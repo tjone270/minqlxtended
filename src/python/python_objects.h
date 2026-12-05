@@ -20,7 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <Python.h>
 
-#include "engine/quake_common.h"
+#include "engine/shared.h"
 
 /*
  * Live views onto the engine's own structs, as Python objects with properties. Reading an

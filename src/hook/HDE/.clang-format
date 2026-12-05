@@ -1,0 +1,3 @@
+# Hacker Disassembler Engine, vendored as-is. Keep the formatter off it.
+DisableFormat: true
+SortIncludes: Never

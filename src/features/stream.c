@@ -37,20 +37,19 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <unistd.h>
 
 #include "common.h"
+#include "server/dllmain.h"
+#include "server/hooks.h"
+#include "server/misc.h"
 #include "stream.h"
-#include "engine/quake_common.h"
 
-extern serverStatic_t *svs; // defined in dllmain.c
-extern server_t *sv;        // defined in dllmain.c; NULL if its pattern did not resolve
-
-#define STREAM_RING_SIZE   (16u * 1024 * 1024) // power of two
-#define STREAM_OUT_SIZE    (256u * 1024)
-#define STREAM_BODY_MAX    (MAX_NETCHAN_MSGLEN + 64) // an outgoing message plus the svc_EOF append
-#define STREAM_FRAME_MAX   (8u + STREAM_BODY_MAX)
-#define STREAM_CS_CHUNK    24576 // configstring payload per record
-#define STREAM_WAIT_MS     100
-#define STREAM_DRAIN_MS    500 // shutdown: how long we wait for the closes to reach the socket
-#define STREAM_INBOUND_MAX 64  // the relay's frames are all fixed-length and small
+#define STREAM_RING_SIZE (16u * 1024 * 1024) // power of two
+#define STREAM_OUT_SIZE (256u * 1024)
+#define STREAM_BODY_MAX (MAX_MSGLEN + 64) // an outgoing message plus the svc_EOF append
+#define STREAM_FRAME_MAX (8u + STREAM_BODY_MAX)
+#define STREAM_CS_CHUNK 24576 // configstring payload per record
+#define STREAM_WAIT_MS 100
+#define STREAM_DRAIN_MS 500   // shutdown: how long we wait for the closes to reach the socket
+#define STREAM_INBOUND_MAX 64 // the relay's frames are all fixed-length and small
 #define STREAM_BACKOFF_MIN 1000
 #define STREAM_BACKOFF_MAX 30000
 
@@ -77,7 +76,7 @@ typedef struct {
     uint32_t flags;
     uint32_t len;   // payload bytes following this header
     uint32_t stamp; // stream_frame_ms when the game thread queued it; see stream_lag_ms
-} stream_rec_hdr_t;          // 28 bytes
+} stream_rec_hdr_t; // 28 bytes
 _Static_assert(sizeof(stream_rec_hdr_t) == 28, "the ring header must have no padding");
 
 typedef struct {
@@ -94,37 +93,37 @@ typedef struct {
 } stream_gap_t;
 
 // Wire frame types. The payload layouts are documented with each emitter below.
-#define SF_HELLO         0x01
-#define SF_HELLO_ACK     0x02
-#define SF_HEARTBEAT     0x03
-#define SF_SLOT_OPEN     0x10
-#define SF_BLOCK         0x11
-#define SF_SLOT_CLOSE    0x12
-#define SF_GAP           0x13
+#define SF_HELLO 0x01
+#define SF_HELLO_ACK 0x02
+#define SF_HEARTBEAT 0x03
+#define SF_SLOT_OPEN 0x10
+#define SF_BLOCK 0x11
+#define SF_SLOT_CLOSE 0x12
+#define SF_GAP 0x13
 #define SF_CONFIGSTRINGS 0x20
-#define SF_SERVER_INFO   0x21
+#define SF_SERVER_INFO 0x21
 
-#define STREAM_MAGIC    0x56544C51u
+#define STREAM_MAGIC 0x56544C51u
 #define STREAM_PROTOCOL 1u
 #define STREAM_SLOT_ANY 0xFFFFu
 
 #define SBF_GAMESTATE 0x01 // SF_BLOCK: this block is the gamestate that opened the POV
-#define SBF_FULL      0x02 // SF_BLOCK: this block is a full, non-delta snapshot
-#define SOF_LIVE      0x01 // SF_SLOT_OPEN: the gamestate behind it is going out now
-#define SOF_REPLAY    0x02 // SF_SLOT_OPEN: a cached gamestate, replayed after a reconnect
-#define SCF_FIRST     0x01
-#define SCF_LAST      0x02
+#define SBF_FULL 0x02      // SF_BLOCK: this block is a full, non-delta snapshot
+#define SOF_LIVE 0x01      // SF_SLOT_OPEN: the gamestate behind it is going out now
+#define SOF_REPLAY 0x02    // SF_SLOT_OPEN: a cached gamestate, replayed after a reconnect
+#define SCF_FIRST 0x01
+#define SCF_LAST 0x02
 
 #define SCR_DISCONNECT 0 // SF_SLOT_CLOSE reasons
 #define SCR_MAP_CHANGE 1
-#define SCR_SHUTDOWN   2
-#define SCR_GAMESTATE  3
-#define SCR_DISABLED   4
+#define SCR_SHUTDOWN 2
+#define SCR_GAMESTATE 3
+#define SCR_DISABLED 4
 
 #define SGR_RING_FULL 0 // SF_GAP reasons
-#define SGR_STALLED   1
+#define SGR_STALLED 1
 #define SGR_LINK_DOWN 2
-#define SGR_LAGGING   3
+#define SGR_LAGGING 3
 
 typedef enum {
     STREAM_THREAD_STOPPED = 0,
@@ -192,27 +191,27 @@ static atomic_int stream_cfg_max_clients;
 static atomic_int stream_cfg_fps;
 static atomic_ullong stream_cfg_steam_id;
 
-static int stream_cfg_int(atomic_int *v) { return atomic_load_explicit(v, memory_order_relaxed); }
+static int stream_cfg_int(atomic_int* v) { return atomic_load_explicit(v, memory_order_relaxed); }
 
 // Game thread only, all of it.
 
-static cvar_t *sv_demoStream;
-static cvar_t *sv_demoStreamHost;
-static cvar_t *sv_demoStreamPort;
-static cvar_t *sv_demoStreamToken;
-static cvar_t *sv_demoStreamTokenFile;
-static cvar_t *sv_demoStreamSlots;
-static cvar_t *sv_demoStreamHeartbeat;
-static cvar_t *sv_demoStreamTimeout;
-static cvar_t *sv_demoStreamStall;
-static cvar_t *sv_demoStreamDrop;
-static cvar_t *sv_demoStreamMaxLag;
-static cvar_t *sv_demoStreamResync;
-static cvar_t *sv_demoStreamResyncPerFrame;
-static cvar_t *sv_demoStreamKeyframeSec;
-static cvar_t *sv_demoStreaming; // read-only, so a player can tell the server streams
-static cvar_t *sv_fps;
-static cvar_t *sv_steamAccount;
+static cvar_t* sv_demoStream;
+static cvar_t* sv_demoStreamHost;
+static cvar_t* sv_demoStreamPort;
+static cvar_t* sv_demoStreamToken;
+static cvar_t* sv_demoStreamTokenFile;
+static cvar_t* sv_demoStreamSlots;
+static cvar_t* sv_demoStreamHeartbeat;
+static cvar_t* sv_demoStreamTimeout;
+static cvar_t* sv_demoStreamStall;
+static cvar_t* sv_demoStreamDrop;
+static cvar_t* sv_demoStreamMaxLag;
+static cvar_t* sv_demoStreamResync;
+static cvar_t* sv_demoStreamResyncPerFrame;
+static cvar_t* sv_demoStreamKeyframeSec;
+static cvar_t* sv_demoStreaming; // read-only, so a player can tell the server streams
+static cvar_t* sv_fps;
+static cvar_t* sv_steamAccount;
 
 static stream_thread_state_t stream_state_cached = STREAM_THREAD_STOPPED;
 static uint8_t stream_active[MAX_STREAM_CLIENTS];
@@ -278,7 +277,7 @@ static size_t stream_in_len;
 // The newest gamestate per slot, replayed on reconnect. It carries the configstrings and entity
 // baselines, and a relay that was down when the client primed cannot decode the POV without it.
 // Baselines hold for the whole map (SV_CreateBaseline runs once, from SV_SpawnServer).
-static unsigned char *stream_gs[MAX_STREAM_CLIENTS];
+static unsigned char* stream_gs[MAX_STREAM_CLIENTS];
 static uint32_t stream_gs_len[MAX_STREAM_CLIENTS];
 static uint32_t stream_gs_seq[MAX_STREAM_CLIENTS];
 static uint32_t stream_gs_gen[MAX_STREAM_CLIENTS];
@@ -300,7 +299,7 @@ static uint64_t stream_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-static void stream_deadline(struct timespec *ts, long ms) {
+static void stream_deadline(struct timespec* ts, long ms) {
     clock_gettime(CLOCK_MONOTONIC, ts);
     ts->tv_sec += ms / 1000;
     ts->tv_nsec += (ms % 1000) * 1000000L;
@@ -310,8 +309,8 @@ static void stream_deadline(struct timespec *ts, long ms) {
     }
 }
 
-static uint64_t stream_hash(const void *data, size_t n, uint64_t seed) {
-    const unsigned char *p = (const unsigned char *)data;
+static uint64_t stream_hash(const void* data, size_t n, uint64_t seed) {
+    const unsigned char* p = (const unsigned char*)data;
     uint64_t h             = seed;
     for (size_t i = 0; i < n; i++) {
         h = (h ^ p[i]) * 1099511628211ull;
@@ -319,62 +318,62 @@ static uint64_t stream_hash(const void *data, size_t n, uint64_t seed) {
     return h;
 }
 
-static void wr_u8(unsigned char *p, uint8_t v) { p[0] = v; }
+static void wr_u8(unsigned char* p, uint8_t v) { p[0] = v; }
 
-static void wr_u16(unsigned char *p, uint16_t v) {
+static void wr_u16(unsigned char* p, uint16_t v) {
     p[0] = (unsigned char)(v & 0xFF);
     p[1] = (unsigned char)((v >> 8) & 0xFF);
 }
 
-static void wr_u32(unsigned char *p, uint32_t v) {
+static void wr_u32(unsigned char* p, uint32_t v) {
     p[0] = (unsigned char)(v & 0xFF);
     p[1] = (unsigned char)((v >> 8) & 0xFF);
     p[2] = (unsigned char)((v >> 16) & 0xFF);
     p[3] = (unsigned char)((v >> 24) & 0xFF);
 }
 
-static void wr_u64(unsigned char *p, uint64_t v) {
+static void wr_u64(unsigned char* p, uint64_t v) {
     wr_u32(p, (uint32_t)(v & 0xFFFFFFFFull));
     wr_u32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFull));
 }
 
-static uint32_t rd_u32(const unsigned char *p) {
+static uint32_t rd_u32(const unsigned char* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static void stream_bump(atomic_uint *counter) {
+static void stream_bump(atomic_uint* counter) {
     atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
 }
 
-static void stream_note_error(const char *what) {
+static void stream_note_error(const char* what) {
     pthread_mutex_lock(&stream_lock);
     snprintf(stream_error, sizeof(stream_error), "%s", what ? what : "");
     pthread_mutex_unlock(&stream_lock);
 }
 
 // Both ring copy helpers require stream_lock and handle wraparound with a split copy.
-static void ring_copy_in(uint64_t pos, const void *src, size_t n) {
+static void ring_copy_in(uint64_t pos, const void* src, size_t n) {
     size_t off   = (size_t)(pos & (STREAM_RING_SIZE - 1));
     size_t first = STREAM_RING_SIZE - off;
     if (first > n) {
         first = n;
     }
     memcpy(stream_ring + off, src, first);
-    memcpy(stream_ring, (const unsigned char *)src + first, n - first);
+    memcpy(stream_ring, (const unsigned char*)src + first, n - first);
 }
 
-static void ring_copy_out(uint64_t pos, void *dst, size_t n) {
+static void ring_copy_out(uint64_t pos, void* dst, size_t n) {
     size_t off   = (size_t)(pos & (STREAM_RING_SIZE - 1));
     size_t first = STREAM_RING_SIZE - off;
     if (first > n) {
         first = n;
     }
     memcpy(dst, stream_ring + off, first);
-    memcpy((unsigned char *)dst + first, stream_ring, n - first);
+    memcpy((unsigned char*)dst + first, stream_ring, n - first);
 }
 
 // Game thread only. Returns 0 on success, -1 if the record does not fit.
-static int stream_put(const stream_rec_hdr_t *hdr, const void *payload) {
+static int stream_put(const stream_rec_hdr_t* hdr, const void* payload) {
     size_t need = sizeof(*hdr) + hdr->len;
     int rc      = -1;
 
@@ -405,7 +404,7 @@ static int stream_put(const stream_rec_hdr_t *hdr, const void *payload) {
 }
 
 // Stream thread only. Returns 0 when the ring is empty.
-static int stream_take(stream_rec_hdr_t *hdr, unsigned char *payload) {
+static int stream_take(stream_rec_hdr_t* hdr, unsigned char* payload) {
     int got = 0;
     pthread_mutex_lock(&stream_lock);
     if (stream_head != stream_tail) {
@@ -447,11 +446,11 @@ static void out_compact(void) {
 // Reserves a frame header plus payload and returns the payload cursor, or NULL if it will not fit.
 //
 //   +0  u8  type    +1  u8  flags    +2  u16 slot    +4  u32 length
-static unsigned char *out_frame(uint8_t type, uint8_t flags, uint16_t slot, uint32_t len) {
+static unsigned char* out_frame(uint8_t type, uint8_t flags, uint16_t slot, uint32_t len) {
     if (out_room() < 8 + (size_t)len) {
         return NULL;
     }
-    unsigned char *p = stream_out + stream_out_head;
+    unsigned char* p = stream_out + stream_out_head;
     wr_u8(p, type);
     wr_u8(p + 1, flags);
     wr_u16(p + 2, slot);
@@ -461,7 +460,7 @@ static unsigned char *out_frame(uint8_t type, uint8_t flags, uint16_t slot, uint
     return p + 8;
 }
 
-static void stream_close_socket(const char *why) {
+static void stream_close_socket(const char* why) {
     if (stream_fd >= 0) {
         close(stream_fd);
         stream_fd = -1;
@@ -483,8 +482,8 @@ static void stream_close_socket(const char *why) {
 //   +0 u32 magic  +4 u32 protocol  +8 u64 session  +16 u64 steam_id
 //   +24 u32 max_clients  +28 u32 sv_fps  +32 token[64]  +96 reserved[32]  +128 build[40]
 // The relay tells servers apart by steam_id, falling back to the peer address.
-static void stream_send_hello(const stream_endpoint_t *ep) {
-    unsigned char *p = out_frame(SF_HELLO, 0, STREAM_SLOT_ANY, 168);
+static void stream_send_hello(const stream_endpoint_t* ep) {
+    unsigned char* p = out_frame(SF_HELLO, 0, STREAM_SLOT_ANY, 168);
     if (!p) {
         return;
     }
@@ -501,13 +500,13 @@ static void stream_send_hello(const stream_endpoint_t *ep) {
     memcpy(p + 128, MINQLXTENDED_VERSION, build_len > 40 ? 40 : build_len);
 }
 
-static void stream_connect(const stream_endpoint_t *ep) {
+static void stream_connect(const stream_endpoint_t* ep) {
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
-    struct addrinfo *res = NULL;
+    struct addrinfo* res = NULL;
     int rc               = getaddrinfo(ep->host, ep->port[0] ? ep->port : "27999", &hints, &res);
     if (rc != 0 || !res) {
         stream_note_error(gai_strerror(rc));
@@ -516,7 +515,7 @@ static void stream_connect(const stream_endpoint_t *ep) {
 
     int timeout_ms = stream_cfg_int(&stream_cfg_timeout_ms);
     int fd         = -1;
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
         fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
         if (fd < 0) {
             continue;
@@ -657,7 +656,7 @@ static void stream_emit_gap(int slot) {
     if (!stream_gap_owed[slot]) {
         return;
     }
-    unsigned char *p = out_frame(SF_GAP, 0, (uint16_t)slot, 16);
+    unsigned char* p = out_frame(SF_GAP, 0, (uint16_t)slot, 16);
     if (!p) {
         return; // no room; the gap stays owed and still goes out ahead of the next block
     }
@@ -682,8 +681,8 @@ static void stream_owe_gap(int slot, uint32_t seq, uint8_t why) {
 
 //   +0 u32 gen  +4 u32 gamestate_seq  +8 u64 steam_id  +16 u32 flags
 //   +20 u32 command_seq  +24 u32 gs_command_seq  +28 u32 reserved  +32 name[40]
-static void stream_emit_open(int slot, const stream_open_t *open, uint32_t gen, uint8_t flags) {
-    unsigned char *p = out_frame(SF_SLOT_OPEN, flags, (uint16_t)slot, 72);
+static void stream_emit_open(int slot, const stream_open_t* open, uint32_t gen, uint8_t flags) {
+    unsigned char* p = out_frame(SF_SLOT_OPEN, flags, (uint16_t)slot, 72);
     if (!p) {
         return;
     }
@@ -701,9 +700,9 @@ static void stream_emit_open(int slot, const stream_open_t *open, uint32_t gen, 
 
 //   +0 u32 seq  +4 u32 gen  +8 body[len]. The body is exactly a .dm_91 block body.
 static void stream_emit_block(int slot, uint32_t seq, uint32_t gen, uint8_t flags,
-                              const unsigned char *body, uint32_t len) {
+                              const unsigned char* body, uint32_t len) {
     stream_emit_gap(slot);
-    unsigned char *p = out_frame(SF_BLOCK, flags, (uint16_t)slot, 8 + len);
+    unsigned char* p = out_frame(SF_BLOCK, flags, (uint16_t)slot, 8 + len);
     if (!p) {
         stream_owe_gap(slot, seq, SGR_STALLED);
         stream_bump(&stream_st_dropped_stall);
@@ -718,7 +717,7 @@ static void stream_emit_block(int slot, uint32_t seq, uint32_t gen, uint8_t flag
 }
 
 static void stream_emit_close(int slot, uint32_t gen, uint32_t reason) {
-    unsigned char *p = out_frame(SF_SLOT_CLOSE, 0, (uint16_t)slot, 8);
+    unsigned char* p = out_frame(SF_SLOT_CLOSE, 0, (uint16_t)slot, 8);
     if (p) {
         wr_u32(p, gen);
         wr_u32(p + 4, reason);
@@ -730,7 +729,7 @@ static void stream_emit_serverinfo(void) {
     if (!stream_info_len) {
         return;
     }
-    unsigned char *p = out_frame(SF_SERVER_INFO, 0, STREAM_SLOT_ANY, 8 + stream_info_len);
+    unsigned char* p = out_frame(SF_SERVER_INFO, 0, STREAM_SLOT_ANY, 8 + stream_info_len);
     if (!p) {
         return;
     }
@@ -739,10 +738,10 @@ static void stream_emit_serverinfo(void) {
     memcpy(p + 8, stream_info, stream_info_len);
 }
 
-static void stream_cache_gamestate(int slot, uint32_t seq, uint32_t gen, const unsigned char *body,
+static void stream_cache_gamestate(int slot, uint32_t seq, uint32_t gen, const unsigned char* body,
                                    uint32_t len) {
     if (!stream_gs[slot]) {
-        stream_gs[slot] = (unsigned char *)malloc(STREAM_BODY_MAX);
+        stream_gs[slot] = (unsigned char*)malloc(STREAM_BODY_MAX);
         if (!stream_gs[slot]) {
             return;
         }
@@ -784,7 +783,7 @@ static void stream_replay(void) {
 
 // One ring record. Cacheable records are kept whether or not the link is up; the rest are dropped
 // and owed as a gap.
-static void stream_apply(const stream_rec_hdr_t *hdr, const unsigned char *payload, int live) {
+static void stream_apply(const stream_rec_hdr_t* hdr, const unsigned char* payload, int live) {
     int slot = hdr->slot;
 
     switch (hdr->type) {
@@ -801,7 +800,7 @@ static void stream_apply(const stream_rec_hdr_t *hdr, const unsigned char *paylo
         if (live) {
             //   +0 u32 server_id  +4 u32 count  then count x { u16 index; u16 len; char[len] }
             // SCF_FIRST begins a fresh set; a frame without it patches the set the relay holds.
-            unsigned char *p =
+            unsigned char* p =
                 out_frame(SF_CONFIGSTRINGS, (uint8_t)hdr->flags, STREAM_SLOT_ANY, 8 + hdr->len);
             if (p) {
                 wr_u32(p, (uint32_t)hdr->seq);
@@ -890,7 +889,7 @@ static void stream_backoff(uint64_t now) {
         stream_backoff_ms < STREAM_BACKOFF_MAX ? stream_backoff_ms * 2 : STREAM_BACKOFF_MAX;
 }
 
-static void *stream_main(void *unused) {
+static void* stream_main(void* unused) {
     (void)unused;
 
     // Keep the engine's signal handling on the main thread. The faults stay unblocked, since
@@ -1008,7 +1007,7 @@ static void *stream_main(void *unused) {
             if (stream_acked && now - stream_last_beat >= (uint64_t)stream_cfg_int(&stream_cfg_heartbeat_ms)) {
                 stream_last_beat = now;
                 //   +0 u32 uptime_ms (of this thread)  +4 u32 bytes still in the ring
-                unsigned char *p = out_frame(SF_HEARTBEAT, 0, STREAM_SLOT_ANY, 8);
+                unsigned char* p = out_frame(SF_HEARTBEAT, 0, STREAM_SLOT_ANY, 8);
                 if (p) {
                     wr_u32(p, (uint32_t)(now - stream_started_at));
                     wr_u32(p + 4, stream_pending_bytes());
@@ -1043,9 +1042,9 @@ static void *stream_main(void *unused) {
     stream_close_socket(NULL);
     for (int i = 0; i < MAX_STREAM_CLIENTS; i++) {
         free(stream_gs[i]);
-        stream_gs[i]          = NULL;
-        stream_gs_len[i]      = 0;
-        stream_gap_owed[i]    = 0;
+        stream_gs[i]       = NULL;
+        stream_gs_len[i]   = 0;
+        stream_gap_owed[i] = 0;
         atomic_store_explicit(&stream_desynced[i], 0, memory_order_relaxed);
     }
     stream_shutdown_seen  = 0;
@@ -1171,7 +1170,7 @@ static void stream_flush_gap(int slot) {
     if (!stream_gap_count[slot]) {
         return;
     }
-    stream_gap_t g = {stream_gap_first[slot], stream_gap_count[slot], stream_gap_reason[slot]};
+    stream_gap_t g       = {stream_gap_first[slot], stream_gap_count[slot], stream_gap_reason[slot]};
     stream_rec_hdr_t hdr = {STREAM_REC_GAP, slot, 0, stream_gen[slot], 0, (uint32_t)sizeof(g)};
     if (stream_put(&hdr, &g) == 0) {
         stream_gap_count[slot] = 0;
@@ -1181,7 +1180,7 @@ static void stream_flush_gap(int slot) {
 // The engine's own check in SV_SendClientSnapshot, read back. Nothing touches deltaMessage
 // between the header write and the send. The two out-of-date fallbacks emit a zero delta byte
 // with deltaMessage still above zero, so a false reading only delays re-arming by one frame.
-static int block_is_full_snapshot(const client_t *client) {
+static int block_is_full_snapshot(const client_t* client) {
     return (client->state != CS_ACTIVE) || (client->deltaMessage <= 0);
 }
 
@@ -1227,7 +1226,7 @@ int Stream_GetRequest(int slot) {
 // reports nothing. Seeded 0, so a server that never streams never says "disconnected".
 static int stream_link_seen;
 
-qboolean Stream_PollLinkChange(stream_link_event_t *out) {
+qboolean Stream_PollLinkChange(stream_link_event_t* out) {
     int up = atomic_load_explicit(&stream_link_up, memory_order_relaxed);
     if (up == stream_link_seen) {
         return qfalse;
@@ -1275,7 +1274,7 @@ int Stream_Interested(int slot) {
     return stream_enabled();
 }
 
-int Stream_Want(int slot, int is_gamestate, client_t *client) {
+int Stream_Want(int slot, int is_gamestate, client_t* client) {
     if (slot < 0 || slot >= MAX_STREAM_CLIENTS) {
         return 0;
     }
@@ -1343,7 +1342,7 @@ int Stream_Want(int slot, int is_gamestate, client_t *client) {
     return 1;
 }
 
-void Stream_Block(int slot, int seq, int is_gamestate, client_t *client, const unsigned char *data,
+void Stream_Block(int slot, int seq, int is_gamestate, client_t* client, const unsigned char* data,
                   uint32_t len) {
     if (slot < 0 || slot >= MAX_STREAM_CLIENTS) {
         return;
@@ -1365,7 +1364,7 @@ void Stream_Block(int slot, int seq, int is_gamestate, client_t *client, const u
     }
 }
 
-void Stream_CatchupBlock(int slot, int seq, const unsigned char *data, uint32_t len) {
+void Stream_CatchupBlock(int slot, int seq, const unsigned char* data, uint32_t len) {
     if (slot < 0 || slot >= MAX_STREAM_CLIENTS || !stream_active[slot]) {
         return;
     }
@@ -1459,7 +1458,7 @@ void Stream_Reset(void) {
 }
 
 static void stream_parse_slots(void) {
-    const char *s = sv_demoStreamSlots ? sv_demoStreamSlots->string : "";
+    const char* s = sv_demoStreamSlots ? sv_demoStreamSlots->string : "";
     if (!strcmp(s, stream_slots_seen)) {
         return;
     }
@@ -1470,14 +1469,14 @@ static void stream_parse_slots(void) {
         return;
     }
     uint64_t mask = 0;
-    for (const char *p = s; *p;) {
+    for (const char* p = s; *p;) {
         while (*p == ',' || *p == ' ') {
             p++;
         }
         if (!*p) {
             break;
         }
-        char *end = NULL;
+        char* end = NULL;
         long n    = strtol(p, &end, 10);
         if (end == p) {
             break;
@@ -1493,8 +1492,8 @@ static void stream_parse_slots(void) {
 // A token from a file keeps the secret out of a cvar dump and out of rcon "cvarlist". Read when
 // the path changes, since this runs on the game thread. "qlx_stream reconnect" re-reads a file
 // whose contents changed under the same path.
-static void stream_read_token(char *out, size_t n) {
-    const char *path = sv_demoStreamTokenFile ? sv_demoStreamTokenFile->string : "";
+static void stream_read_token(char* out, size_t n) {
+    const char* path = sv_demoStreamTokenFile ? sv_demoStreamTokenFile->string : "";
 
     if (!stream_token_cached || strcmp(path, stream_tokenfile_seen)) {
         snprintf(stream_tokenfile_seen, sizeof(stream_tokenfile_seen), "%s", path);
@@ -1502,7 +1501,7 @@ static void stream_read_token(char *out, size_t n) {
         stream_token_cache[0] = '\0';
 
         if (path[0]) {
-            FILE *fh = fopen(path, "rb");
+            FILE* fh = fopen(path, "rb");
             if (!fh) {
                 DebugPrint("stream: could not read the token file %s\n", path);
             } else {
@@ -1578,7 +1577,7 @@ static void stream_publish_timers(void) {
     }
 }
 
-static void stream_put_configstrings(int serverid, const unsigned char *buf, uint32_t used,
+static void stream_put_configstrings(int serverid, const unsigned char* buf, uint32_t used,
                                      uint32_t count, uint32_t flags) {
     stream_rec_hdr_t hdr = {STREAM_REC_CONFIGSTRINGS, 0, serverid, count, flags, used};
     stream_put(&hdr, buf);
@@ -1597,7 +1596,7 @@ static void stream_publish_configstrings(int serverid) {
     int first      = 1;
 
     for (int i = 0; i < MAX_CONFIGSTRINGS; i++) {
-        const char *value = sv->configstrings[i];
+        const char* value = sv->configstrings[i];
         if (!value || !value[0]) {
             continue;
         }
@@ -1628,7 +1627,7 @@ static void stream_publish_guid(int serverid) {
     if (!sv) {
         return;
     }
-    const char *guid = sv->configstrings[CS_MATCH_GUID];
+    const char* guid = sv->configstrings[CS_MATCH_GUID];
     if (!guid) {
         guid = "";
     }
@@ -1652,7 +1651,7 @@ static void stream_publish_serverinfo(int serverid) {
     if (!sv || !sv->configstrings[CS_SERVERINFO]) {
         return;
     }
-    const char *info = sv->configstrings[CS_SERVERINFO];
+    const char* info = sv->configstrings[CS_SERVERINFO];
     uint32_t len     = (uint32_t)strlen(info);
     if (len >= MAX_INFO_STRING) {
         len = MAX_INFO_STRING - 1;
@@ -1733,7 +1732,7 @@ static void stream_force_resyncs(void) {
         if (!stream_resync_pending[slot] || !stream_active[slot]) {
             continue;
         }
-        client_t *cl = &svs->clients[slot];
+        client_t* cl = &svs->clients[slot];
         if (cl->state != CS_ACTIVE || cl->netchan.unsentFragments) {
             continue; // it would not be sent a snapshot this frame anyway
         }
@@ -1799,7 +1798,7 @@ void Stream_Frame(void) {
     stream_force_resyncs();
 }
 
-void Stream_Status(stream_status_t *out) {
+void Stream_Status(stream_status_t* out) {
     memset(out, 0, sizeof(*out));
     out->enabled   = stream_enabled();
     out->connected = atomic_load_explicit(&stream_link_up, memory_order_relaxed);
@@ -1830,6 +1829,7 @@ void Stream_Status(stream_status_t *out) {
                  sv_maxclients->integer < MAX_STREAM_CLIENTS)
                     ? sv_maxclients->integer
                     : MAX_STREAM_CLIENTS;
+
     out->slot_count = limit;
     for (int i = 0; i < limit; i++) {
         out->slots[i].slot      = i;
@@ -1892,16 +1892,16 @@ void Stream_Init(void) {
     sv_demoStreamHost = Cvar_Get("sv_demoStreamHost", "", CVAR_ARCHIVE);
     sv_demoStreamPort = Cvar_Get("sv_demoStreamPort", "27999", CVAR_ARCHIVE);
     // Never CVAR_SERVERINFO or CVAR_SYSTEMINFO: those go out to every client that connects.
-    sv_demoStreamToken          = Cvar_Get("sv_demoStreamToken", "", CVAR_ARCHIVE);
-    sv_demoStreamTokenFile      = Cvar_Get("sv_demoStreamTokenFile", "", CVAR_ARCHIVE);
-    sv_demoStreamSlots          = Cvar_Get("sv_demoStreamSlots", "", CVAR_ARCHIVE);
-    sv_demoStreamHeartbeat      = Cvar_Get("sv_demoStreamHeartbeat", "5000", CVAR_ARCHIVE);
-    sv_demoStreamTimeout        = Cvar_Get("sv_demoStreamTimeout", "5000", CVAR_ARCHIVE);
-    sv_demoStreamStall          = Cvar_Get("sv_demoStreamStall", "2000", CVAR_ARCHIVE);
-    sv_demoStreamDrop           = Cvar_Get("sv_demoStreamDrop", "10000", CVAR_ARCHIVE);
+    sv_demoStreamToken     = Cvar_Get("sv_demoStreamToken", "", CVAR_ARCHIVE);
+    sv_demoStreamTokenFile = Cvar_Get("sv_demoStreamTokenFile", "", CVAR_ARCHIVE);
+    sv_demoStreamSlots     = Cvar_Get("sv_demoStreamSlots", "", CVAR_ARCHIVE);
+    sv_demoStreamHeartbeat = Cvar_Get("sv_demoStreamHeartbeat", "5000", CVAR_ARCHIVE);
+    sv_demoStreamTimeout   = Cvar_Get("sv_demoStreamTimeout", "5000", CVAR_ARCHIVE);
+    sv_demoStreamStall     = Cvar_Get("sv_demoStreamStall", "2000", CVAR_ARCHIVE);
+    sv_demoStreamDrop      = Cvar_Get("sv_demoStreamDrop", "10000", CVAR_ARCHIVE);
     // How far behind live the stream may fall before blocks are dropped. 0 lets the ring fill,
     // about eighty seconds on a busy server.
-    sv_demoStreamMaxLag = Cvar_Get("sv_demoStreamMaxLag", "2000", CVAR_ARCHIVE);
+    sv_demoStreamMaxLag         = Cvar_Get("sv_demoStreamMaxLag", "2000", CVAR_ARCHIVE);
     sv_demoStreamResync         = Cvar_Get("sv_demoStreamResync", "1", CVAR_ARCHIVE);
     sv_demoStreamResyncPerFrame = Cvar_Get("sv_demoStreamResyncPerFrame", "1", CVAR_ARCHIVE);
     // Forces a full snapshot on each streamed POV at least this often, so a relay can start late

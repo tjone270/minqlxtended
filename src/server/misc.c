@@ -21,7 +21,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "common.h"
 #include "maps_parser.h"
-#include "engine/quake_common.h"
+#include "misc.h"
 
 // See common.h for what this is for and why it needs no locking.
 static pthread_t game_thread;

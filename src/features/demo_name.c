@@ -1,6 +1,6 @@
 /*
-Copyright (C) 2015 Mino <mino@minomino.org>
-Copyright (C) 2022-2026 Thomas Jones <me@thomasjones.id.au>
+Copyright (C) 2026 alexeytihomirov
+Copyright (C) 2026 Thomas Jones <me@thomasjones.id.au>
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -23,7 +23,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // Length of the well-formed UTF-8 sequence at s, or 0 if there isn't one. We use RFC 3629's
 // table, so overlong forms, surrogates, anything above U+10FFFF and stray continuation bytes
 // all give 0. Stops at the first byte that fails, so a NUL ends it safely.
-static size_t utf8_seq_len(const unsigned char *s) {
+static size_t utf8_seq_len(const unsigned char* s) {
     unsigned char lead = s[0];
     unsigned char lo   = 0x80;
     unsigned char hi   = 0xBF;
@@ -62,7 +62,7 @@ static size_t utf8_seq_len(const unsigned char *s) {
     return len;
 }
 
-static unsigned utf8_code_point(const unsigned char *s, size_t len) {
+static unsigned utf8_code_point(const unsigned char* s, size_t len) {
     unsigned cp = s[0] & (0xFF >> (len + 1));
     for (size_t i = 1; i < len; i++) {
         cp = (cp << 6) | (s[i] & 0x3F);
@@ -77,9 +77,9 @@ static int hidden_or_control(unsigned cp) {
            (cp >= 0x2028 && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) || cp == 0xFEFF;
 }
 
-void Demo_SanitiseName(char *dst, size_t n, const char *src) {
-    const unsigned char *s = (const unsigned char *)src;
-    size_t j = 0;
+void Demo_SanitiseName(char* dst, size_t n, const char* src) {
+    const unsigned char* s = (const unsigned char*)src;
+    size_t j               = 0;
 
     for (size_t i = 0; s && s[i] && j + 1 < n;) {
         unsigned char c = s[i];

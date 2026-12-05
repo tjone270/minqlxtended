@@ -42,8 +42,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "common.h"
 #include "engine/patterns.h"
-#include "engine/quake_common.h"
+#include "engine/shared.h"
 #include "rcon_send.h"
+#include "server/dllmain.h"
 
 // libzmq's option number, from zmq.h (unchanged since libzmq 3).
 #define RCON_ZMQ_SNDTIMEO 28
@@ -57,7 +58,7 @@ typedef struct {
 
 typedef int (*rcon_zmq_setsockopt_ptr)(void* socket, int option, const void* value, size_t len);
 
-static rcon_zsock_head_t** rcon_zsock;  // the engine's global; NULL while unresolved
+static rcon_zsock_head_t** rcon_zsock; // the engine's global; NULL while unresolved
 static rcon_zmq_setsockopt_ptr rcon_zmq_setsockopt;
 
 static cvar_t* sv_rconSendTimeout;

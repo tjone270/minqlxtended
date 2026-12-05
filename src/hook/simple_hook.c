@@ -22,8 +22,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "common.h"
 #include "HDE/hde64.h"
+#include "common.h"
 #include "protect.h"
 #include "trampoline.h"
 
@@ -142,7 +142,7 @@ static trmp_pool_t* pool_for(pint target) {
 // it runs unless something jumps there, so the JMP_ABS may cover it when it's only padding (90,
 // 66 90, 0F 1F /0 or CC). Returns where the padding reaches JUMP_SIZE, else 0.
 // SV_HandleSteamPacket needs this: a 13-byte early return and a 3-byte nop before its body.
-static int PaddedPrologueEnd(const uint8_t* target, int last) {
+static int padded_prologue_end(const uint8_t* target, int last) {
     int end = last;
     for (int terminator = 1; end < (int)JUMP_SIZE; terminator = 0) {
         hde64s hs;
@@ -203,7 +203,7 @@ int Hook(void* target, void* replacement, void** func_ptr) {
     // CreateTrampolineFunction stops at a ret or an unconditional jump, so `difference` can fall
     // short of the JMP_ABS. We only write over what follows if it's padding.
     if (difference < (int)JUMP_SIZE) { // cast: JUMP_SIZE is a sizeof, so unsigned
-        difference = PaddedPrologueEnd((const uint8_t*)target, difference);
+        difference = padded_prologue_end((const uint8_t*)target, difference);
         if (!difference) {
             return -13; // prologue too short to patch safely.
         }

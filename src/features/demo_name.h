@@ -1,6 +1,6 @@
 /*
-Copyright (C) 2015 Mino <mino@minomino.org>
-Copyright (C) 2022-2026 Thomas Jones <me@thomasjones.id.au>
+Copyright (C) 2026 alexeytihomirov
+Copyright (C) 2026 Thomas Jones <me@thomasjones.id.au>
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -25,6 +25,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // NUL-terminated. Colour codes are stripped and a space becomes '_'. We keep ASCII letters,
 // digits, '-', '_' and whole UTF-8 characters, and drop punctuation, '/', '.', controls, bidi
 // and invisible characters and malformed UTF-8. An empty result becomes "x".
-void Demo_SanitiseName(char *dst, size_t n, const char *src);
+void Demo_SanitiseName(char* dst, size_t n, const char* src);
 
 #endif /* DEMO_NAME_H */

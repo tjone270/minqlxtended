@@ -25,7 +25,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "common.h"
 #include "patches.h"
 #include "protect.h"
-#include "engine/quake_common.h"
 
 _Static_assert(sizeof(PTRN_VOTE_CLIENTKICK_FIX) == sizeof(MASK_VOTE_CLIENTKICK_FIX) &&
                    sizeof(PRE_VOTE_CLIENTKICK_FIX) == sizeof(MASK_VOTE_CLIENTKICK_FIX),
@@ -116,9 +115,9 @@ static int already_patched(pint offset, const char* pattern, const char* mask) {
 }
 
 void vote_clientkick_fix(void) {
-    pint        offset = ADDR_VOTE_CLIENTKICK_FIX;
-    const char* pre    = PRE_VOTE_CLIENTKICK_FIX;
-    size_t      length = strlen(MASK_VOTE_CLIENTKICK_FIX);
+    pint offset     = ADDR_VOTE_CLIENTKICK_FIX;
+    const char* pre = PRE_VOTE_CLIENTKICK_FIX;
+    size_t length   = strlen(MASK_VOTE_CLIENTKICK_FIX);
 
     if (memcmp((const void*)offset, pre, length)) {
         if (already_patched(offset, PTRN_VOTE_CLIENTKICK_FIX, MASK_VOTE_CLIENTKICK_FIX)) {

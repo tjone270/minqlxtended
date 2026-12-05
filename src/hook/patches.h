@@ -19,6 +19,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef PATCHES_H
 #define PATCHES_H
 
+#include "server/dllmain.h"
+#include "server/hooks.h"
+
 void patch_vm(void);
 
 #define VM_SEARCH_START ((pint)qagame + 0xB000)

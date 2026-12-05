@@ -10,8 +10,19 @@ ColumnLimit: 0
 MaxEmptyLinesToKeep: 2
 NamespaceIndentation: All
 PointerAlignment: Left
-DerivePointerBinding: true
+DerivePointerBinding: false
 AlignOperands: true
 AlignConsecutiveAssignments: true
 InsertBraces: true
 InsertNewlineAtEOF: true
+# Python's object-header macros carry their own ; and , so clang-format needs telling, or it
+# joins the next line onto them. The thread-state pair hides an open { and its }, and the
+# lines between them stay at the outer indent, as in CPython.
+StatementMacros:
+  - PyObject_HEAD
+  - PyObject_VAR_HEAD
+  - Py_BEGIN_ALLOW_THREADS
+  - Py_END_ALLOW_THREADS
+Macros:
+  - 'PyVarObject_HEAD_INIT(type, size)={1, type}, size,'
+  - 'PyObject_HEAD_INIT(type)={1, type},'

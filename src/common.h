@@ -32,8 +32,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define SV_TAGS_PREFIX "minqlxtended-nopy"
 #endif
 
-// TODO: Add minqlxtended version to serverinfo.
-
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>

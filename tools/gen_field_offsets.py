@@ -23,8 +23,8 @@
 
 Rewrites the header in place, idempotently. The offsets are compiled out of the real headers
 so that reordering a field fails the build naming the Python attribute, rather than silently
-returning its neighbour. This only checks engine_fields.h against quake_common.h; what pins
-quake_common.h to the game module is its disassembly-derived _Static_asserts, not generated.
+returning its neighbour. This only checks engine_fields.h against the engine headers; what pins
+those to the game module is their own disassembly-derived _Static_asserts.
 """
 
 import argparse
@@ -96,7 +96,7 @@ def parse_lists(text):
 
 def compute_offsets(lists, cc, includes):
     """Compile a throwaway program that prints offsetof for every field."""
-    src = ['#include <stddef.h>', '#include <stdio.h>', '#include "engine/quake_common.h"',
+    src = ['#include <stddef.h>', '#include <stdio.h>', '#include "engine/game.h"',
            "int main(void) {"]
     for list_name, fields in lists.items():
         struct = LISTS[list_name]
