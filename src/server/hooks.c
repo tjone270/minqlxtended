@@ -145,9 +145,7 @@ qboolean __cdecl My_Sys_IsLANAddress(netadr_t adr) {
     return qtrue; // the server will always believe that all IPs presented are LAN addresses
 }
 
-// Steam answers a server query with a packet much larger than the request, so a query with a
-// forged source address can be used to flood someone else. A query over the limit is reported as
-// handled, so it never reaches Steam.
+// A query over the limit is reported as handled, so Steam never sees it.
 int __cdecl My_SV_HandleSteamPacket(const netadr_t* from, const msg_t* msg) {
     if (!SteamQueryLimit_Allow(from, msg)) {
         return 1;
@@ -780,7 +778,7 @@ void HookStatic(void) {
     }
 
     if (SV_HandleSteamPacket != NULL) {
-        // Not fatal: without the hook the server only runs without the query limit.
+        // Not fatal: the server just runs without the limit.
         res = Hook((void*)SV_HandleSteamPacket, My_SV_HandleSteamPacket, (void*)&SV_HandleSteamPacket);
         if (res) {
             DebugPrint("ERROR: Failed to hook SV_HandleSteamPacket: %d\n", res);

@@ -21,24 +21,14 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "engine/quake_common.h"
 
 /*
- * Rate limit for the server queries (A2S_INFO, A2S_PLAYER, A2S_RULES) that SV_HandleSteamPacket
- * hands to Steam. Steam answers a query with a packet that is much larger than the request, and
- * the request is a single UDP packet with an easily forged source address, so an unlimited server
- * can be abused to flood someone else. A dropped query is reported to the server as handled, so
- * it never reaches Steam. Nothing but those three queries is ever limited.
- *
- * There is one token bucket per IPv4 source and one for all sources together. The buckets of the
- * sources live in a fixed table, so a flood from many forged addresses cannot make memory grow.
- * Everything runs on the game thread, which is where SV_HandleSteamPacket is called from.
- *
- * Cvars (0 disables a limit, they are read again every five seconds):
- *   qlx_steamQueryRate        queries per second and source (default 1)
- *   qlx_steamQueryBurst       queries a source can send at once (default 10)
- *   qlx_steamQueryGlobalRate  queries per second from all sources together (default 10)
+ * Rate limits A2S_INFO, A2S_PLAYER and A2S_RULES before they reach Steam. Steam's reply is
+ * several times the size of the query, so with a forged source address the server becomes a
+ * reflector. One token bucket per IPv4 source, in a fixed table, and one for everyone. Game
+ * thread only. qlx_steamQueryRate, qlx_steamQueryBurst and qlx_steamQueryGlobalRate set the
+ * limits; 0 turns one off, and they're read again every five seconds.
  */
 
-// Registers the cvars with their defaults. A value that is already set, e.g. by server.cfg or
-// the command line, is kept.
+// Registers the cvars. Values already set by server.cfg or the command line are kept.
 void SteamQueryLimit_Init(void);
 
 // Returns 1 if the packet may go on to Steam and 0 if it has to be dropped.

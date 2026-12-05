@@ -26,7 +26,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "engine/quake_common.h"
 #include "features/steam_query_limit.h"
 
-// Defaults of the cvars. They follow the limits ioquake3 applies to its status requests.
+// The same limits ioquake3 puts on getstatus.
 #define DEFAULT_RATE 1.0         // Queries per second and source.
 #define DEFAULT_BURST 10.0       // Queries a source can send at once.
 #define DEFAULT_GLOBAL_RATE 10.0 // Queries per second from all sources together.
@@ -41,12 +41,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define TABLE_BITS 11
 #define TABLE_SIZE (1 << TABLE_BITS)
 
-// Every connectionless packet starts with four 0xFF bytes. The Steam queries go on with their opcode.
+// A connectionless packet starts with four 0xFF bytes, and a Steam query's opcode follows.
 static const unsigned char QUERY_HEADER[4] = {0xFF, 0xFF, 0xFF, 0xFF};
 static const char QUERY_OPCODES[]          = "TUV"; // A2S_INFO, A2S_PLAYER, A2S_RULES
 
 typedef struct {
-    double rate; // A rate of 0 disables the limit.
+    double rate; // 0 turns the limit off
     double burst;
     double global_rate;
 } query_limits_t;
@@ -78,7 +78,7 @@ static uint64_t NowMs(void) {
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-// The global bucket holds at least one token, so rates below 1 per second still let a query through.
+// At least one token, so a global rate below 1 a second still lets queries through.
 static double GlobalCapacity(void) {
     return limits.global_rate > 1.0 ? limits.global_rate : 1.0;
 }
@@ -106,14 +106,14 @@ static unsigned SlotIndex(const unsigned char* source) {
 }
 
 static int SourceAllows(const unsigned char* source, uint64_t now_ms) {
-    if (limits.rate <= 0.0) {
+    // Either at 0 turns the source limit off. A bucket with a burst of 0 would drop everything.
+    if (limits.rate <= 0.0 || limits.burst <= 0.0) {
         return 1;
     }
 
     slot_t* slot = &slots[SlotIndex(source)];
-    // A source that meets a slot another source still uses shares its bucket, so colliding sources
-    // are limited together and can never reset each other's limit. A slot whose bucket is full has
-    // been idle and is taken over.
+    // Sources that hash to a busy slot share its bucket, so one can't reset another's limit. A full
+    // bucket means the slot has gone idle, and the new source takes it over.
     int takes_over = !slot->in_use || (memcmp(slot->source, source, 4) != 0 && RefilledTokens(&slot->bucket, limits.rate, limits.burst, now_ms) >= limits.burst);
     if (takes_over) {
         memcpy(slot->source, source, 4);
@@ -133,7 +133,7 @@ static int GlobalAllows(uint64_t now_ms) {
     return TryTakeToken(&global_bucket, limits.global_rate, GlobalCapacity(), now_ms);
 }
 
-// Reads a cvar as a non-negative number. A missing cvar or anything else gives the default.
+// Reads a cvar as a non-negative number. A missing cvar or a bad value gives the default.
 static double CvarValue(const char* name, double default_value) {
     cvar_t* cvar = Cvar_FindVar(name);
     if (cvar == NULL || cvar->string == NULL) {
@@ -184,18 +184,20 @@ static int IsSteamQuery(const msg_t* msg) {
         return 0;
     }
 
-    return memcmp(msg->data, QUERY_HEADER, sizeof(QUERY_HEADER)) == 0 && strchr(QUERY_OPCODES, msg->data[sizeof(QUERY_HEADER)]) != NULL;
+    // memchr, since strchr would also match the terminator for a 0 byte.
+    return memcmp(msg->data, QUERY_HEADER, sizeof(QUERY_HEADER)) == 0 &&
+           memchr(QUERY_OPCODES, msg->data[sizeof(QUERY_HEADER)], sizeof(QUERY_OPCODES) - 1) != NULL;
 }
 
 void SteamQueryLimit_Init(void) {
     char value[32];
 
     snprintf(value, sizeof(value), "%g", DEFAULT_RATE);
-    Cvar_Get(CVAR_RATE, value, 0);
+    Cvar_Get(CVAR_RATE, value, CVAR_ARCHIVE);
     snprintf(value, sizeof(value), "%g", DEFAULT_BURST);
-    Cvar_Get(CVAR_BURST, value, 0);
+    Cvar_Get(CVAR_BURST, value, CVAR_ARCHIVE);
     snprintf(value, sizeof(value), "%g", DEFAULT_GLOBAL_RATE);
-    Cvar_Get(CVAR_GLOBAL_RATE, value, 0);
+    Cvar_Get(CVAR_GLOBAL_RATE, value, CVAR_ARCHIVE);
 }
 
 int SteamQueryLimit_Allow(const netadr_t* from, const msg_t* msg) {
@@ -207,7 +209,7 @@ int SteamQueryLimit_Allow(const netadr_t* from, const msg_t* msg) {
     uint64_t now_ms = NowMs();
     RefreshLimits(now_ms);
 
-    // The source limit comes first, so a source that is over its limit cannot drain the global one.
+    // Source first, so a source over its limit can't drain the global bucket.
     int allowed = SourceAllows(from->ip, now_ms) && GlobalAllows(now_ms);
     if (!allowed) {
         dropped++;
