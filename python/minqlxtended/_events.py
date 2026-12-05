@@ -700,7 +700,8 @@ class GameStartDispatcher(EventDispatcher):
 
 class GameEndDispatcher(EventDispatcher):
     """Event that goes off when a game ends. ``aborted`` is True when the match stopped
-    without a result: a forfeit, a map change mid-game, or an admin ending it.
+    without a result: a forfeit, or an admin ending it. A map change or map_restart during
+    a game doesn't fire it; ``new_game`` follows both.
 
     Scores and per-player stats are not passed: read them off :class:`minqlxtended.Game`
     and :attr:`minqlxtended.Player.expanded_stats`, which are live at the time this fires.
