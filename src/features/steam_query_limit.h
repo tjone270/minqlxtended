@@ -18,7 +18,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef STEAM_QUERY_LIMIT_H
 #define STEAM_QUERY_LIMIT_H
 
-#include "engine/quake_common.h"
+#include "engine/protocol.h"
 
 /*
  * Rate limits A2S_INFO, A2S_PLAYER and A2S_RULES before they reach Steam. Steam's reply is
@@ -26,6 +26,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * reflector. One token bucket per IPv4 source, in a fixed table, and one for everyone. Game
  * thread only. qlx_steamQueryRate, qlx_steamQueryBurst and qlx_steamQueryGlobalRate set the
  * limits; 0 turns one off, and they're read again every five seconds.
+ *
+ * A2S_RULES has the largest reply, so it has a second set of limits it must also pass:
+ * qlx_steamQueryRulesRate, qlx_steamQueryRulesBurst and qlx_steamQueryRulesGlobalRate.
+ * qlx_steamQueryDropRules 1 answers none of them.
  */
 
 // Registers the cvars. Values already set by server.cfg or the command line are kept.
