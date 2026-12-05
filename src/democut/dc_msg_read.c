@@ -21,12 +21,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 // Read half of the .dm_91 message bitstream: id Tech 3's MSG_Read* for the
-// Huffman path only, plus the protocol-91 delta decoders.
+// Huffman path, plus the protocol-91 delta decoders.
 //
-// Every out-of-range access sets msg->readOverrun instead of erroring out the
-// way the engine does: this library parses files that a crashed server may have
-// truncated mid-block, and the caller wants "this file ends here" rather than a
-// fatal.
+// Reading out of range sets msg->readOverrun and carries on. A crashed server
+// can leave a file cut off mid-block, and the caller only needs to know where
+// it ends.
 
 #include "dc_msg.h"
 #include "dc_huffman.h"
@@ -71,10 +70,9 @@ int dc_msg_read_bits(dc_msg_t *msg, int bits) {
             msg->readOverrun = 1;
             return 0;
         }
-        // The coder's own single-bit read, inlined. This loop runs once per
-        // delta-field "changed?" flag, which makes it the hottest thing in the
-        // parser by call count; going through a function that parks the cursor
-        // in a thread-local on every bit cost more than the read itself.
+        // dc_get_bit, inlined. It runs for every delta field's "changed" bit,
+        // so it's the hottest loop in the parser. Going through the coder's
+        // thread-local cursor cost more than the read itself.
         for (i = 0; i < nbits; i++) {
             value |= (((msg->data[msg->bit >> 3] >> (msg->bit & 7)) & 1) << i);
             msg->bit++;
@@ -104,9 +102,8 @@ int dc_msg_read_bits(dc_msg_t *msg, int bits) {
     return value;
 }
 
-// -1 signals "past the end", which is how the string readers detect a truncated
-// message; a genuine 0xFF byte comes back as 255 because the field is read
-// unsigned.
+// Returns -1 past the end, so the string readers can spot a truncated message.
+// A real 0xFF byte comes back as 255.
 static int dc_msg_read_byte_raw(dc_msg_t *msg) {
     int c = (unsigned char)dc_msg_read_bits(msg, 8);
     if (msg->readcount > msg->cursize) {
@@ -148,11 +145,9 @@ static const char *dc_read_string_common(dc_msg_t *msg, char *string, int size) 
         if (c == -1 || c == 0) {
             break;
         }
-        // The engine rewrites '%' on the way in (format-string hardening) for
-        // protocol 91 too, so a configstring that round-trips through here
-        // matches what a real client has in memory, not what the file holds.
-        // Kept deliberately: dropping it would make a re-encoded gamestate
-        // differ from the one the engine would have built from the same bytes.
+        // The engine turns '%' into '.' on the way in (format-string
+        // hardening), protocol 91 included. Doing the same keeps a re-encoded
+        // gamestate identical to what a real client would have built.
         if (c == '%') {
             c = '.';
         }
@@ -281,7 +276,7 @@ void dc_msg_read_delta_playerstate(dc_msg_t *msg, const dc_playerState_t *from, 
             continue;
         }
         if (field->bits == 0) {
-            // float: no "exactly zero" bit here, unlike the entity encoding
+            // float, with no "exactly zero" bit for playerstates
             if (dc_msg_read_bits(msg, 1) == 0) {
                 trunc         = dc_msg_read_bits(msg, DC_FLOAT_INT_BITS);
                 trunc        -= DC_FLOAT_INT_BIAS;

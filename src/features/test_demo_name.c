@@ -1,13 +1,26 @@
-// Standalone harness for Demo_SanitiseName, the player-name part of a demo filename.
-//
-// Build (from the repository root):
+/*
+Copyright (C) 2026 alexeytihomirov
+Copyright (C) 2026 Thomas Jones <me@thomasjones.id.au>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Standalone test for Demo_SanitiseName, the player-name part of a demo filename. It has its
+// own main(), so like src/democut's harnesses it stays out of the Makefile. Build and run it
+// from the repository root; it exits non-zero on a failure.
 //     gcc -std=gnu11 -O2 -Wall -Wextra -Isrc -o test_demo_name src/features/test_demo_name.c src/features/demo_name.c
-//
-// Usage:
-//     ./test_demo_name            runs every case below, exits non-zero on a failure
-//
-// Not part of the Makefile on purpose, like src/democut's harnesses: it has its
-// own main() and must not link into the .so.
+//     ./test_demo_name
 
 #include <stdio.h>
 #include <string.h>
@@ -43,6 +56,17 @@ static const case_t cases[] = {
     {"overlong form dropped", "\xC0\xAF", 64, "x"},
     {"surrogate dropped", "\xED\xA0\x80", 64, "x"},
     {"above U+10FFFF dropped", "\xF4\x90\x80\x80", 64, "x"},
+    {"C1 controls dropped", "a\xC2\x80" "b\xC2\x9B" "c\xC2\x9F" "d", 64, "abcd"},
+    {"U+00A0 kept after the C1 range", "\xC2\xA0", 64, "\xC2\xA0"},
+    {"right-to-left override dropped", "abc\xE2\x80\xAE" "fed", 64, "abcfed"},
+    {"bidi isolates dropped", "\xE2\x81\xA6" "a\xE2\x81\xA9", 64, "a"},
+    {"arabic letter mark dropped", "a\xD8\x9C" "b", 64, "ab"},
+    {"zero-width space and joiner dropped", "a\xE2\x80\x8B" "b\xE2\x80\x8D" "c", 64, "abc"},
+    {"line separator dropped", "a\xE2\x80\xA8" "b", 64, "ab"},
+    {"word joiner dropped", "a\xE2\x81\xA0" "b", 64, "ab"},
+    {"byte order mark dropped", "\xEF\xBB\xBF" "abc", 64, "abc"},
+    {"only invisible characters", "\xE2\x80\x8B\xEF\xBB\xBF", 64, "x"},
+    {"en dash kept next to the dropped range", "a\xE2\x80\x93" "b", 64, "a\xE2\x80\x93" "b"},
     // A buffer of 4 holds one two-byte character plus NUL; the second must not be cut in half.
     {"never a cut sequence at the buffer end", "\xD0\x9F\xD0\xB5", 4, "\xD0\x9F"},
     {"ascii fills the buffer exactly", "abcdef", 4, "abc"},

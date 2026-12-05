@@ -212,13 +212,17 @@ SIGNATURES = {
     "start_demo": "(client_id: int, /) -> bool",
     "stop_demo": "(client_id: int, /) -> bool",
     "demo_status": "(client_id: int, /) -> DemoStatus",
+    "flush_demo": "(client_id: int, /) -> bool",
+    "demo_scan": "(path: str, arm_seq: int = ..., max_bytes: int = ..., /) -> DemoScan",
+    "demo_cut": ("(path: str, out_path: str, start_ms: int, end_ms: int, start_seq: int = ..., "
+                 "max_bytes: int = ..., /) -> None"),
+    "demo_index": "(path: str, /) -> tuple[DemoScan, list[tuple[int, int, int, int]]]",
     "reliable_status": "() -> ReliableStatus",
     "start_stream": "(client_id: int, /) -> bool",
     "stop_stream": "(client_id: int, /) -> bool",
     "stream_status": "() -> StreamStatus",
     "drop_item": "(client_id: int, item_id: int, angle: float = ..., /) -> int | None",
     "respawn_item": "(entity_id: int, delay: int, /) -> bool",
-    "set_position": "(client_id: int, position: Vector3, /) -> bool",
     "remove_entity": "(entity_id: int, /) -> bool",
     "spawn_entity": ("(classname: str, keys: dict[str, str | int | float | "
                      "Sequence[float]] | None = ..., /) -> Entity | None"),

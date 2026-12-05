@@ -25,23 +25,21 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "dc_protocol.h"
 
-// The static Huffman code every .dm_91 message is coded with. The tree itself
-// and the lookup tables derived from it are private to dc_huffman.c; callers
-// only ever need "give me the next byte" and "put this byte".
+// The static Huffman code every .dm_91 message is coded with. The tree and its
+// lookup tables are private to dc_huffman.c.
 //
 // Builds the tree on first use. Thread-safe and idempotent, so every entry
 // point can just call it.
 void dc_huff_init_static(void);
 
-// Decodes one symbol starting at bit *offset and advances *offset past it.
-// On running out of input it returns 0 and sets *offset to maxoffset + 1,
-// which is how the message layer detects a truncated block - same contract
-// id Tech 3's Huff_offsetReceive has.
+// Decodes one symbol at bit *offset and moves *offset past it. If the input
+// runs out it returns 0 and sets *offset to maxoffset + 1, which the message
+// layer treats as a truncated block. Same contract as Huff_offsetReceive.
 int dc_huff_decode_byte(const dc_byte *fin, int *offset, int maxoffset);
 
-// Encodes one symbol at bit *offset and advances *offset past it. Writing past
-// maxoffset leaves *offset at maxoffset + 1, which the message layer turns into
-// an overflow - same contract as Huff_offsetTransmit.
+// Encodes one symbol at bit *offset and moves *offset past it. Writing past
+// maxoffset leaves *offset at maxoffset + 1, and the message layer turns that
+// into an overflow. Same contract as Huff_offsetTransmit.
 void dc_huff_encode_byte(int ch, dc_byte *fout, int *offset, int maxoffset);
 
 #endif /* DC_HUFFMAN_H */

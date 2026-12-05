@@ -21,13 +21,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <stddef.h>
 
-// Copies the part of src that can go into a demo filename into dst (at most n
-// bytes, always NUL-terminated). Colour codes ("^N") are stripped, a space
-// becomes '_', ASCII letters, digits, '-' and '_' pass through, and so does any
-// well-formed UTF-8 sequence, whole or not at all - a player called "Петров"
-// keeps that name on disk. Everything else (punctuation, '/', '.', control
-// bytes, stray or malformed UTF-8 bytes) is dropped. An empty result is "x" so
-// the name is never missing from the filename.
+// Copies the parts of src that can go in a demo filename into dst, at most n bytes and always
+// NUL-terminated. Colour codes are stripped and a space becomes '_'. We keep ASCII letters,
+// digits, '-', '_' and whole UTF-8 characters, and drop punctuation, '/', '.', controls, bidi
+// and invisible characters and malformed UTF-8. An empty result becomes "x".
 void Demo_SanitiseName(char *dst, size_t n, const char *src);
 
 #endif /* DEMO_NAME_H */

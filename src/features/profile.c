@@ -65,6 +65,7 @@ static const char* const prof_names[PROF_COUNT] = {
     "rcon",
     "custom_command",
     "demo_finished",
+    "demo_flushed",
     "player_death",
     "round_countdown",
     "round_start",

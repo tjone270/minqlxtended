@@ -23,22 +23,16 @@ COMMON_SOURCES = src/server/dllmain.c src/server/hooks.c src/server/commands.c \
                  src/hook/simple_hook.c src/hook/trampoline.c src/hook/patches.c \
                  src/hook/protect.c \
                  src/features/demos.c src/features/demo_name.c src/features/profile.c \
-                 src/features/demo_match.c src/features/stream.c src/features/rcon_send.c
-# democut: this repo's own .dm_91 reader/cutter (plain C, gnu11), which
-# src/features/demo_match.c calls for demo_scan()/demo_index()/demo_cut().
-# In COMMON_SOURCES so all four targets link demo_match.c.
-COMMON_SOURCES += src/democut/democut.c \
-                  src/democut/dc_parser.c \
-                  src/democut/dc_msg_read.c \
-                  src/democut/dc_msg_write.c \
-                  src/democut/dc_fields.c \
-                  src/democut/dc_huffman.c
+                 src/features/stream.c src/features/rcon_send.c
 
 SOURCES_NOPY += $(COMMON_SOURCES)
 SOURCES += $(COMMON_SOURCES) \
            src/features/reliable.c src/features/scoreboard.c src/features/game_events.c \
            src/features/console_command.c \
            src/python/python_embed.c src/python/python_dispatchers.c src/python/python_objects.c
+# democut, our .dm_91 reader and cutter, for the demo_scan, demo_cut and demo_index natives.
+SOURCES += src/democut/democut.c src/democut/dc_parser.c src/democut/dc_msg_read.c \
+           src/democut/dc_msg_write.c src/democut/dc_fields.c src/democut/dc_huffman.c
 
 # One object directory per target. The four sets of flags differ, and a shared directory
 # would let stale -O0 debug objects link into the release .so.

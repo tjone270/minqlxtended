@@ -20,10 +20,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "demo_name.h"
 
-// Length of the well-formed UTF-8 sequence starting at s, or 0 if there is none
-// there. Follows RFC 3629's table, so an overlong form, a surrogate and anything
-// above U+10FFFF are rejected along with a stray continuation byte. Reads no
-// further than the first byte that fails, so a NUL ends the check safely.
+// Length of the well-formed UTF-8 sequence at s, or 0 if there isn't one. We use RFC 3629's
+// table, so overlong forms, surrogates, anything above U+10FFFF and stray continuation bytes
+// all give 0. Stops at the first byte that fails, so a NUL ends it safely.
 static size_t utf8_seq_len(const unsigned char *s) {
     unsigned char lead = s[0];
     unsigned char lo   = 0x80;
@@ -49,7 +48,7 @@ static size_t utf8_seq_len(const unsigned char *s) {
         len = 4;
         hi  = 0x8F; // above is past U+10FFFF
     } else {
-        return 0; // ASCII, a continuation byte on its own, or C0/C1/F5..FF
+        return 0; // ASCII, a continuation byte on its own, 0xC0, 0xC1 or 0xF5..0xFF
     }
 
     if (s[1] < lo || s[1] > hi) {
@@ -61,6 +60,21 @@ static size_t utf8_seq_len(const unsigned char *s) {
         }
     }
     return len;
+}
+
+static unsigned utf8_code_point(const unsigned char *s, size_t len) {
+    unsigned cp = s[0] & (0xFF >> (len + 1));
+    for (size_t i = 1; i < len; i++) {
+        cp = (cp << 6) | (s[i] & 0x3F);
+    }
+    return cp;
+}
+
+// C1 controls, the bidi controls, and the zero-width and other invisible format characters.
+// They can reorder how a filename displays or make two names look the same.
+static int hidden_or_control(unsigned cp) {
+    return (cp >= 0x80 && cp <= 0x9F) || cp == 0x061C || (cp >= 0x200B && cp <= 0x200F) ||
+           (cp >= 0x2028 && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) || cp == 0xFEFF;
 }
 
 void Demo_SanitiseName(char *dst, size_t n, const char *src) {
@@ -88,7 +102,11 @@ void Demo_SanitiseName(char *dst, size_t n, const char *src) {
             i++;
             continue;
         }
-        if (j + len >= n) { // the whole character or nothing: never a cut sequence.
+        if (hidden_or_control(utf8_code_point(s + i, len))) {
+            i += len;
+            continue;
+        }
+        if (j + len >= n) { // copy the whole character or stop, so a sequence is never cut
             break;
         }
         memcpy(dst + j, s + i, len);

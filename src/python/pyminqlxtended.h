@@ -82,10 +82,9 @@ extern PyObject* client_spawn_handler;
 
 extern PyObject* kamikaze_use_handler;
 extern PyObject* kamikaze_explode_handler;
-extern PyObject* demo_recording_started_handler;
-extern PyObject* demo_match_finalized_handler;
 
 extern PyObject* demo_finished_handler;
+extern PyObject* demo_flushed_handler;
 extern PyObject* demo_stream_handler;
 
 // Events sourced from the game module.
@@ -158,6 +157,7 @@ void ClientSpawnDispatcher(int client_id);
 void KamikazeUseDispatcher(int client_id);
 void KamikazeExplodeDispatcher(int client_id, int is_used_on_demand);
 void DemoFinishedDispatcher(int client_id, const char* path, long bytes, int discarded, int failed);
+void DemoFlushedDispatcher(int client_id, const char* path, long bytes, int failed);
 void StreamStateDispatcher(int connected, const char* endpoint, const char* error);
 
 /* Events read out of the game module. killer_id is -1 when no client is responsible, mod is a
@@ -224,12 +224,5 @@ void CvarChangedDispatcher(const char* name, const char* old_value, const char* 
  * whether it's a pickup, so most calls aren't. entity_id is the item's own entity. Gated.
  * Returns 0 when a handler cancelled; the touch then never reaches Touch_Item. */
 int ItemTouchDispatcher(int client_id, int entity_id);
-
-void DemoRecordingStartedDispatcher(int slot, const char* path, const char* name);
-
-// Fired from the dedicated demo finalize thread (demo_match.c), not the game
-// thread. Handlers must not read live game-thread state (players(), Player,
-// Entity/GameClient, client_t); cvar reads are fine.
-void DemoMatchFinalizedDispatcher(const char* match_id);
 
 #endif /* PYMINQLXTENDED_H */

@@ -21,18 +21,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 // Quake Live protocol 91 (.dm_91) wire types, trimmed to what a demo cutter
-// needs. Derived from id Tech 3's q_shared.h with the Quake Live additions
-// wolfcamql's own q_shared.h carries (the engine that plays these very files);
-// the network field tables in dc_msg_read.c / dc_msg_write.c index these
-// structs by byte offset exactly as MSG_WriteDeltaEntity does upstream, so a
-// member may NOT be reordered, resized or removed without editing those tables
-// in lockstep.
+// needs. From id Tech 3's q_shared.h plus the Quake Live fields in wolfcamql's
+// q_shared.h. The codec reads and writes each member listed in dc_fields.c as a
+// 32-bit int or float at its offset, so those members have to stay 4 bytes.
 //
-// EVERY symbol here is prefixed dc_ / DC_ on purpose. This code is linked into
-// minqlxtended.so, which is injected into the Quake Live dedicated server - a
-// process that already exports its own MSG_*/Huff_*/entityState_t. An
-// unprefixed duplicate would be an interposition hazard, not just a style
-// problem.
+// Everything is prefixed dc_ / DC_ because this code is linked into the Quake
+// Live server, which has its own MSG_*, Huff_* and entityState_t. A duplicate
+// name could get resolved to the wrong copy.
 
 #ifndef DC_PROTOCOL_H
 #define DC_PROTOCOL_H
@@ -58,8 +53,8 @@ typedef uint8_t dc_byte;
 #define DC_MAX_STRING_CHARS  1024
 #define DC_BIG_INFO_STRING   8192
 
-// qcommon.h: MAX_MSGLEN 16384*2. Every .dm_91 block must fit in this, and the
-// engine refuses to play one that does not.
+// qcommon.h's MAX_MSGLEN. Every .dm_91 block has to fit in this; the engine
+// won't play one that doesn't.
 #define DC_MAX_MSGLEN       16384 * 2
 
 // The client's snapshot backup ring. A snapshot's wire deltaNum is "how many
@@ -222,10 +217,9 @@ typedef struct dc_playerState_s {
     int weaponPrimary;
 } dc_playerState_t;
 
-// One client snapshot as the reader resolves it: the wire deltaNum, plus the
-// window into the parser's entity ring this snapshot's entities occupy. Kept
-// separate from dc_entityState_t storage so a snapshot can be memcpy'd into the
-// PACKET_BACKUP ring cheaply, exactly like idClientSnapshot.
+// One client snapshot as the reader resolves it. Its entities sit in a window
+// of the parser's entity ring, so a snapshot is cheap to memcpy into the
+// PACKET_BACKUP ring, like idClientSnapshot.
 typedef struct {
     int valid;
     int snapFlags;

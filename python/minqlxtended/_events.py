@@ -993,29 +993,15 @@ class DemoFinishedDispatcher(EventDispatcher):
         return super().dispatch(client_id, path, size, discarded, failed)
 
 
-class DemoRecordingStartedDispatcher(EventDispatcher):
-    """Fires when native per-match demo capture binds a slot's open segment to a
-    match. Carries the final, match-named path the file will be published under."""
-    name = "demo_recording_started"
+class DemoFlushedDispatcher(EventDispatcher):
+    """Event that goes off when the demo writer has done a :func:`minqlxtended.flush_demo`. The
+    first ``size`` bytes of ``path`` are a whole demo you can cut while the player is still
+    recorded. ``path`` is None if the flush failed."""
+    name = "demo_flushed"
 
     @override
-    def dispatch(self, slot, path, name):
-        return super().dispatch(slot, path, name)
-
-
-class DemoMatchFinalizedDispatcher(EventDispatcher):
-    """Fires when the native demo finalize thread finishes the last segment for a
-    match. Runs off the game thread (a dedicated finalize thread, see
-    demo_match.c's demo_finalize_main()) - handlers must not read live game-thread
-    state (minqlxtended.players(), Player objects, Entity/GameClient, client_t),
-    since this can fire concurrently with game-thread activity for a later,
-    unrelated match. The match_id argument and cvar reads are safe.
-    """
-    name = "demo_match_finalized"
-
-    @override
-    def dispatch(self, match_id):
-        return super().dispatch(match_id)
+    def dispatch(self, client_id, path, size, failed):
+        return super().dispatch(client_id, path, size, failed)
 
 
 class DemoStreamDispatcher(EventDispatcher):
@@ -1044,8 +1030,7 @@ EVENT_DISPATCHERS.add_dispatcher(PlayerSpawnDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(KamikazeUseDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(KamikazeExplodeDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(DemoFinishedDispatcher)
-EVENT_DISPATCHERS.add_dispatcher(DemoRecordingStartedDispatcher)
-EVENT_DISPATCHERS.add_dispatcher(DemoMatchFinalizedDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(DemoFlushedDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(DemoStreamDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(StatsDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(VoteCalledDispatcher)

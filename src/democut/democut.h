@@ -1,62 +1,41 @@
-// democut - a self-contained .dm_91 (Quake Live protocol 91) reader and cutter.
+/*
+Copyright (C) 2026 alexeytihomirov
+Copyright (C) 2026 Thomas Jones <me@thomasjones.id.au>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// democut reads and cuts .dm_91 (Quake Live protocol 91) demos. Plugins call it through
+// minqlxtended.demo_scan, demo_cut and demo_index.
 //
-// This is the public surface src/features/demo_match.c is written against. It
-// replaces a 1.3 MB vendored C++ copy of uberdemotools plus its extern "C"
-// bridge; the API, its units and its failure modes are deliberately unchanged
-// from that bridge, because demo_match.c's two-stage cut depends on every one
-// of them. What DID change is that everything behind it is now plain C
-// (gnu11), built with the same gcc the rest of minqlxtended is, with no C++
-// toolchain and no third-party tree involved.
+// The protocol tables, the Huffman coder and the delta encoders are ports of id Software's
+// Quake III Arena source, GPL version 2 or later (via wolfcamql). The cut picks messages the way
+// uberdemotools does, which is id Tech 3's CL_Parse* with an output side.
 //
-// Licensing: GPLv2, like minqlxtended itself. The protocol tables, the Huffman
-// coder and the delta encoders are ports of id Software's Quake III Arena
-// source (via wolfcamql, the Quake Live-capable engine that plays these files);
-// the cut's message selection rules are a port of what the previously vendored
-// uberdemotools did, which is itself id Tech 3's CL_Parse* with an output side.
+// start_ms/end_ms are the demo's server time: ms since the map loaded on the server that
+// recorded it. One real capture ran from 176550 to 703000. Take them from demo_scan() on the
+// same file; wall time is no use here.
 //
-// ===========================================================================
-// THE CLOCK. Read this before touching a start/end value anywhere.
-// ===========================================================================
+// end_ms = -1 is an error, since demo_cut() rejects start_ms >= end_ms. To cut to the end of a
+// file, pass its last_ms from demo_scan() or INT32_MAX. The window stops at the last snapshot.
 //
-// start_ms/end_ms are in the demo's *server time* clock: milliseconds since the
-// map loaded on the server that recorded it. This is NOT wall-clock/epoch time
-// and NOT "milliseconds since this recording started" - a real per-player
-// capture from this pipeline had its first snapshot at 176550 and its last at
-// 703000, i.e. the file begins 176.55 s of server uptime in, not at 0. The
-// numbers to feed demo_cut() come from demo_scan() on the same file (first_ms /
-// last_ms / arm_ms), never from wall time; job->seed_at in demo_match.c is wall
-// time and is deliberately never used for this.
-//
-// end_ms = -1 does NOT mean "cut to the end of the file". It never did: the
-// vendored cutter silently queued zero cuts for it and still reported success,
-// leaving an empty output folder with nothing logged, which cost a live test
-// run once. demo_cut() rejects start_ms >= end_ms outright (non-zero return,
-// message in err_buf) so that failure mode cannot come back silently. To cut to
-// the end of a file, pass that file's own last_ms from demo_scan(), or a large
-// sentinel such as INT32_MAX - the window test clamps to the last snapshot that
-// actually exists.
-//
-// ===========================================================================
-// WHAT A CUT ACTUALLY PRODUCES
-// ===========================================================================
-//
-// A .dm_91 is a delta chain whose first message MUST be a gamestate, so a cut
-// cannot simply copy bytes from the middle of a file. demo_cut() therefore
-// walks the input, keeps the accumulated config strings and entity baselines,
-// and at the first message whose server time falls inside [start_ms, end_ms]
-// writes a SYNTHESIZED gamestate carrying that state - replacing that message's
-// own content, which is why the first snapshot of a cut output is the one from
-// the SECOND in-window message, not the first. Everything after it is
-// re-encoded message by message until the first message past end_ms.
-//
-// Three properties of that output matter to callers:
-//   - Message sequence numbers are the input's own, unchanged. A snapshot's
-//     delta reference is relative ("this many messages back"), so renumbering
-//     would repoint every one of them.
-//   - Server command sequence numbers ARE renumbered from 0, because the
-//     synthesized gamestate restarts that counter and the client refuses a gap.
-//   - The first snapshot written is forced to be a full (non-delta) one, since
-//     the frame it was delta-encoded against is not in the output.
+// A .dm_91 has to start with a gamestate. demo_cut() keeps the config strings and baselines as it
+// reads, and writes a gamestate built from them in place of the first message in the window, so
+// the cut's first snapshot comes from the second in-window message. After that:
+//   - Message sequence numbers are copied as they are, since snapshot deltas count messages back.
+//   - Server command sequence numbers restart at 0 with the new gamestate. The client refuses a gap.
+//   - The first snapshot is written in full, since its delta base isn't in the output.
 
 #ifndef DEMOCUT_H
 #define DEMOCUT_H
@@ -65,132 +44,86 @@
 extern "C" {
 #endif
 
-// Cuts [start_ms, end_ms] out of in_path (a .dm_91) into a new file under
-// out_folder, named "<input stem>_CUT_<mmss>_<mmss>.dm_91". out_folder must be
-// a directory the caller can treat as exclusively this call's own, so there is
-// never more than one candidate output file to find afterwards - demo_match.c
-// creates a per-invocation scratch directory for exactly this reason (a prior
-// design globbed a shared folder for "the newest .dm_91" and raced).
+// Cuts [start_ms, end_ms] out of in_path into out_path, replacing any file there.
 //
-// Returns 0 on success. On failure returns non-zero and writes a human-readable
-// message into err_buf (truncated to err_buf_len). Producing no output file at
-// all counts as a failure here, deliberately: the caller cannot tell an empty
-// scratch directory apart from a cut that selected nothing, and silently
-// shipping the untrimmed capture instead is the wrong default.
+// Returns 0 on success, or non-zero with a message in err_buf (truncated to err_buf_len). A cut
+// that writes no file, or only a gamestate, is a failure, and a failed cut removes what it wrote.
 //
-// start_seq is a lower bound on the BLOCK SEQUENCE NUMBER at which the window
-// may open (pass -1 for none, i.e. time alone decides). It exists because
-// [start_ms, end_ms] on its own cannot identify a point in a real capture: a
-// map_restart resets the server clock WITHOUT sending a fresh gamestate, so one
-// gamestate-0 file can hold two clock epochs whose numeric ranges overlap, and
-// the stale earlier one comes first - a time-only test opens the cut there and
-// the output carries a backward clock jump (seen live on 2026-09-17: every POV
-// of a match shipped untrimmed and unindexed for exactly this reason). Block
-// sequence numbers are monotonic over the whole file, so a caller that sampled
-// one at the instant it wants (demo_match.c's arm_seq, or demo_scan's live_seq)
-// can pin the opening edge exactly. The CLOSING edge is still time-only: a
-// reset after the opening edge is a genuinely unusable window, and callers gate
-// on clock_resets_since_arm / clock_resets_since_live for that.
-int demo_cut(const char *in_path, const char *out_folder,
+// start_seq is the lowest block sequence number the window may open on, or -1 to go by time
+// alone. One file can hold two clock epochs with overlapping times: after a map change, a client
+// that stays connected is sent snapshots on the previous map's clock until it acknowledges the
+// new gamestate, and a time-only cut opens in that stretch. sv_demoSkipMapLoad keeps it out of
+// our own captures; older ones still have it. Block sequence numbers only go up, so pass one
+// sampled at the moment you want (the arm_seq you gave demo_scan, or its live_seq). The
+// closing edge is time-only: check clock_resets_since_arm or clock_resets_since_live is 0 first.
+//
+// Only the first max_bytes bytes of in_path are read, as if the file ended there, or all of it
+// when max_bytes is negative. That's how a plugin cuts from a capture that is still recording,
+// up to the length demo_flushed reported. With a limit, a missing "<name>.part" is opened as
+// <name>, since the writer renames it when the capture ends.
+int demo_cut(const char *in_path, long long max_bytes, const char *out_path,
              int start_ms, int end_ms, int start_seq,
              char *err_buf, int err_buf_len);
 
-// ---------------------------------------------------------------------------
-// Reading a .dm_91's own server-time clock.
-//
-// The capture side (upstream demos.c) never decodes message content: all it
-// knows about a message is the netchan outgoingSequence it stamped into the
-// file's 8-byte per-block header. demo_scan() closes that gap - it walks the
-// framing itself, decodes each message, and reports the server times it finds,
-// keyed by that same sequence number. The correlation is exact, not heuristic:
-// the sequence number the caller reads out of the block header IS the
-// messageNum the snapshot inside that block is stamped with.
-// ---------------------------------------------------------------------------
+// The capture side only knows the netchan outgoingSequence it writes into each block's 8-byte
+// header. demo_scan() decodes the messages and reports server times by that same number, which
+// is the messageNum of the snapshot inside the block.
 
-// Everything demo_scan reports is scoped to the demo's FIRST gamestate, because
-// that is the only one demo_cut() addresses. This is not a theoretical
-// distinction: real per-POV captures have been seen with two gamestates, whose
-// server-time clock jumps backwards mid-file (1077875 -> 7625) when the level
-// reloads; treating such a file as one continuous clock silently produces a
-// negative span. Callers must check gamestate_count and refuse to cut when it
-// is not 1. The normal capture path can only ever produce 1, so anything else
-// means a stranded or hand-recovered file.
+// demo_scan() only reports on the first gamestate, since that's all demo_cut() can cut. A level
+// reload adds a second one and the clock jumps backwards (1077875 -> 7625 in a real capture), so
+// refuse to cut when gamestate_count isn't 1. The normal capture path always writes 1.
 typedef struct demo_scan_s {
     // Server time (ms) of the first / last snapshot of gamestate 0.
     // -1 when there is no snapshot at all.
     int first_ms;
     int last_ms;
 
-    // Server time (ms) of the first snapshot carried by a message whose
-    // sequence number is >= the arm_seq passed in - i.e. "what the server clock
-    // read at the instant this POV was armed". -1 if arm_seq was negative or no
-    // message at/after it carried a snapshot.
+    // Server time (ms) of the first snapshot in a message whose sequence number is >= arm_seq:
+    // the server clock when this POV was armed. -1 if arm_seq was negative or no snapshot came
+    // at or after it.
     int arm_ms;
 
-    // Server time (ms) of the first snapshot at/after config string
-    // DEMO_CS_WARMUP_INDEX is set to "\time\0" (QL's "match in progress"),
-    // considering only updates at/after arm_seq. In other words: the server
-    // clock at the instant the countdown ended and the match went live.
-    // -1 when no such update happens at/after arm_seq - normal for a file that
-    // was already in progress when it started (cs 5 then only appears in the
-    // gamestate, never as a command) and for a pure-warmup file. Diagnostic
-    // only - see demo_match.c for why the two-stage cut deliberately does NOT
-    // move its window to this time.
+    // Server time (ms) of the first snapshot once config string DEMO_CS_WARMUP_INDEX is set to
+    // "\time\0", the moment the match went live. Only updates at or after arm_seq count. -1 when
+    // there's no such update, as in a file that starts mid-match (cs 5 is then only in the
+    // gamestate) or one that is all warmup.
     int live_ms;
 
-    // Block sequence number of the message that carried the live_ms snapshot,
-    // i.e. demo_cut()'s start_seq for a cut that starts at live_ms. -1 whenever
-    // live_ms is -1.
+    // Block sequence number of the message with the live_ms snapshot: the start_seq for a cut
+    // from live_ms. -1 whenever live_ms is -1.
     int live_seq;
 
-    // The clock epoch arm_ms lives in: the block sequence number and the server
-    // time of that epoch's FIRST snapshot. Both -1 when arm_ms is -1.
+    // 1 when the first gamestate already has the match in progress (DEMO_CS_WARMUP_INDEX is
+    // "\time\0"), as in a capture that began mid-match. live_ms stays -1 for such a file.
+    int gamestate_live;
+
+    // Block sequence number and server time of the first snapshot in arm_ms's clock epoch. Both
+    // -1 when arm_ms is -1.
     //
-    // This is the pair to hand demo_cut() when the window should open EARLIER
-    // than arm_ms - a caller wanting "from a few seconds before this instant"
-    // (demo_match.c's mid-match joiner) cannot pass arm_seq as start_seq,
-    // because that is precisely the point it needs to reach back past. Passing
-    // arm_epoch_seq instead still excludes every earlier clock epoch (which is
-    // all start_seq was ever protecting against) while leaving the time bound
-    // free to move anywhere inside this one. arm_epoch_firstms is how far back
-    // that can go: the epoch's own first snapshot, so a caller can clamp.
-    //
-    // For a window that starts exactly at arm_ms this pair is equivalent to
-    // arm_seq: server time is monotonic within one epoch, so the first message
-    // at/after arm_epoch_seq whose time is >= arm_ms IS the arm message.
+    // Pass arm_epoch_seq as start_seq to open the window before arm_ms, as for a player who
+    // joined mid-match. Earlier epochs still stay out, and arm_epoch_firstms is as far back as
+    // the window can go. For a window that starts at arm_ms this works the same as arm_seq, since
+    // server time only goes forward within an epoch.
     int arm_epoch_seq;
     int arm_epoch_firstms;
 
-    // Number of gamestate messages in the whole file. 1 for anything the normal
-    // capture path produces; anything else means first_ms/last_ms/arm_ms only
-    // describe the leading gamestate and demo_cut() must not be used.
+    // Number of gamestate messages in the whole file. The normal capture path always writes 1.
+    // With more, first_ms/last_ms/arm_ms only cover the first, and you can't use demo_cut().
     int gamestate_count;
 
-    // How many times the server-time clock jumped BACKWARDS between two
-    // consecutive snapshots inside gamestate 0, counted over the WHOLE file.
-    // Non-zero here is common and often harmless: a raw capture stays open
-    // across back-to-back matches on the same map with no client reconnect, and
-    // a soft server respawn between them resets the server clock WITHOUT
-    // sending a new gamestate - so a raw capture can legitimately hold a stale,
-    // already-consumed match's tail, then a clock reset, then the current
-    // match's clean data. That leading pre-arm portion is discarded by the cut
-    // regardless, so a reset confined to it must not veto the cut. Kept for
-    // diagnostics; gate the cut on clock_resets_since_arm instead.
+    // How many times the server clock jumped backwards between two snapshots of gamestate 0, over
+    // the whole file. A capture that starts at a map change has one near its start, where it
+    // leaves the previous map's clock (see start_seq above). The cut drops everything before the
+    // arm point anyway, so check clock_resets_since_arm instead.
     int clock_resets;
 
-    // Same count, but only for resets detected AT OR AFTER arm_ms was found
-    // (i.e. within the region demo_cut() will actually be asked to select from).
-    // -1 when arm_seq was negative. THIS is the field to check being 0 before
-    // trusting a cut of [arm_ms, last_ms]: the cut selects messages by a plain
-    // "start <= t <= end" comparison with no notion of where in the file a
-    // message sits, so a reset inside the scanned window means two clock epochs
-    // really do overlap the requested range and the cut would be silently wrong
-    // rather than failing.
+    // The same count, only for resets at or after arm_ms. -1 when arm_seq was negative. Check
+    // it's 0 before cutting [arm_ms, last_ms]. The closing edge is time-only, so a reset in there
+    // puts a backwards clock jump in the cut and demo_cut() won't complain.
     int clock_resets_since_arm;
 
-    // Same, counted from live_ms instead of arm_ms - for the caller that cuts
-    // [live_ms, last_ms] (demo_match.c's trim-only path) and therefore only
-    // cares about resets inside THAT region. -1 when arm_seq was negative.
+    // The same, counted from live_ms, for a cut of [live_ms, last_ms]. -1 when arm_seq was
+    // negative.
     int clock_resets_since_live;
 
     // Diagnostics. snapshot_count covers gamestate 0 only; message_count is the
@@ -198,42 +131,30 @@ typedef struct demo_scan_s {
     int snapshot_count;
     int message_count;
 
-    // The client number of the player who recorded the demo, straight off the
-    // FIRST gamestate message. -1 when the file has no gamestate at all. This
-    // is the demo's own idea of "whose POV is this", which is not necessarily
-    // the server slot the capture side named the file after.
+    // Client number of the player who recorded the demo, from the first gamestate. -1 when the
+    // file has no gamestate. It can differ from the server slot in the file's name.
     int client_num;
 } demo_scan_t;
 
-// QL's warmup/in-progress config string (the spec's "cs 5"). Confirmed against
-// real per-POV captures: index 5 is the only config string carrying a "\time\"
-// key, and it goes "\time\-1" (no match) -> "\time\<absolute start time>"
-// (countdown running) -> "\time\0" (in progress). Note the countdown value is a
-// large positive number, so "not -1" is NOT the same as "live"; only an exact 0
-// means the match is running.
+// QL's warmup config string (cs 5), the only one with a "\time\" key in real captures. It goes
+// "\time\-1" with no match, "\time\<start time>" during the countdown, then "\time\0" once the
+// match is live. The countdown value is a large positive number, so only an exact 0 is live.
 #define DEMO_CS_WARMUP_INDEX 5
 
-// Walks in_path once and fills *out. arm_seq may be negative to skip the
-// arm_ms/live_ms lookups. Returns 0 on success, non-zero with a message in
-// err_buf otherwise.
-int demo_scan(const char *in_path, int arm_seq, demo_scan_t *out,
+// Walks in_path once and fills *out. max_bytes limits the walk as it does for demo_cut. arm_seq
+// may be negative to skip the arm_ms/live_ms lookups. Returns 0 on success, non-zero with a
+// message in err_buf otherwise.
+int demo_scan(const char *in_path, long long max_bytes, int arm_seq, demo_scan_t *out,
               char *err_buf, int err_buf_len);
 
-// ---------------------------------------------------------------------------
-// The per-POV snapshot byte index (index/<demo stem>.snaps.json).
-//
-// demo_index() is demo_scan()'s walk with the per-snapshot rows kept instead of
-// thrown away. Both go through ONE internal walker, so there is exactly one
-// implementation of "decode this file" and the two can never disagree about
-// what a file contains.
-// ---------------------------------------------------------------------------
+// demo_index() is demo_scan()'s walk with a row kept for each snapshot, for the per-POV byte
+// index (index/<demo stem>.snaps.json). Both use the same walker, so they always agree on what's
+// in a file.
 
 typedef struct demo_snap_s {
-    // Byte offset, from the start of the file, of this message's OWN 8-byte
-    // (int32 seq, int32 len) header - not of the payload behind it. This is the
-    // spec's "index_framing": "with_header" convention. The value comes from
-    // the walker's own read loop, which is also what hands the message to the
-    // parser, so offset and server time cannot desync.
+    // File offset of this message's 8-byte (int32 seq, int32 len) header, the spec's
+    // "index_framing": "with_header". It comes from the same read loop that hands the message to
+    // the parser, so offset and server time always match.
     long long off;
 
     // Server time (ms) of the snapshot this message carries. Same clock as
@@ -244,18 +165,11 @@ typedef struct demo_snap_s {
     // the next message's header starts at off + 8 + len.
     int len;
 
-    // The svc_snapshot "deltaNum" byte as the file actually carries it: how
-    // many messages BACK the snapshot this one is delta-compressed against
-    // sits. 0 means a full/keyframe snapshot that can be decoded with no
-    // history - the only rows a seeker can jump straight to. It is the RELATIVE
-    // wire value on purpose: an absolute message number would be meaningless
-    // after a cut renumbers nothing but drops everything before its gamestate.
+    // The svc_snapshot deltaNum byte as written in the file: how many messages back this
+    // snapshot's delta base is. 0 is a full snapshot that decodes with no history, the only kind
+    // a seeker can jump straight to.
     //
-    // Never -1 from this implementation. The field keeps the "-1 means could
-    // not be determined" contract the vendored bridge had (it had to recover
-    // this value from uberdemotools' internals, which could fail), so consumers
-    // written against that contract keep working; delta_unknown below is
-    // therefore always 0 now.
+    // The contract allows -1 for "couldn't tell", but this code always reads the real byte.
     int delta;
 } demo_snap_t;
 
@@ -264,18 +178,18 @@ typedef struct demo_index_result_s {
     demo_scan_t scan;
 
     // One row per snapshot of gamestate 0, in file order. NULL when count is 0.
-    // Owned by the caller: release with demo_index_free().
+    // Free it with demo_index_free().
     demo_snap_t *snaps;
     int count; // always equals scan.snapshot_count on success
 
-    // How many rows got delta = -1. Always 0 with this implementation, which
-    // reads the byte directly out of the message it just decoded.
+    // How many rows got delta = -1. Always 0 here, since we read the byte straight out of the
+    // decoded message.
     int delta_unknown;
 } demo_index_result_t;
 
 // Walks in_path once and fills *out, including a row per snapshot.
 // Returns 0 on success, non-zero with a message in err_buf otherwise.
-// On success the caller MUST call demo_index_free(out) exactly once.
+// On success the caller must call demo_index_free(out).
 int demo_index(const char *in_path, demo_index_result_t *out,
                char *err_buf, int err_buf_len);
 

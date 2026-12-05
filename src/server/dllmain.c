@@ -294,7 +294,7 @@ static void SearchFunctions(void) {
         DebugPrint("WARNING: Unable to resolve sv. minqlxtended.server will raise.\n");
     }
 
-    // A tolerated miss, like the two above: it only costs sv_rconSendTimeout.
+    // Allowed to miss, like the two above. We only lose sv_rconSendTimeout.
     RconSend_Resolve(&module);
 
     if (failed) {
@@ -545,8 +545,9 @@ void InitializeVm(void) {
 void InitializeCvars(void) {
     sv_maxclients = Cvar_FindVar("sv_maxclients");
 
-    Demo_Init();   // Register the sv_demo* cvars now.
-    Stream_Init(); // ...and the sv_demoStream* ones.
+    Demo_Init();     // Register the sv_demo* cvars now.
+    Stream_Init();   // ...and the sv_demoStream* ones.
+    RconSend_Init(); // ...and sv_rconSendTimeout.
 #ifndef NOPY
     Reliable_Init();   // Same for qlx_reliable*.
     Scoreboard_Init(); // ...and qlx_scoreboard*.

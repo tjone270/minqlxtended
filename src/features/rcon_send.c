@@ -1,30 +1,39 @@
-// rcon_send.c - a send timeout on the engine's zmq rcon socket.
+/*
+Copyright (C) 2026 alexeytihomirov
+Copyright (C) 2026 Thomas Jones <me@thomasjones.id.au>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Com_Printf sends each console line to every rcon client through idZMQ_Printf (0x44c270). The
+// socket has no send timeout, so when a client's pipe fills the game thread waits on it. If that
+// client has gone away it never drains, and the server hangs with the process still running.
+// With ZMQ_SNDTIMEO set the send fails, and idZMQ_Printf drops the client and prints "zmq RCON
+// client disconnected".
 //
-// The engine sends every console line to every rcon client it knows: Com_Printf calls a
-// function in id_zmq.cpp (PTRN_RCON_BROADCAST) that walks its client list and, per client,
-// sends the identity frame and then the text through czmq on a ROUTER socket with
-// ZMQ_ROUTER_MANDATORY set. When the identity send fails it drops the client and prints
-// "zmq RCON client disconnected". That send is blocking and the socket has no send timeout,
-// so if libzmq answers EAGAIN for a client (its pipe is full) the game thread waits until
-// that pipe drains. For a client that went away, it never does: the server stops dead with
-// the process alive, and only a restart brings it back. Seen on 2026-10-25 with a client
-// that disconnected while the game was printing; the stack was My_Com_Printf -> Com_Printf
-// -> the broadcast -> zmq_msg_send -> poll(timeout=-1), the client's TCP connection already
-// gone and its identity the only one left in the engine's list.
+// The engine has a use-after-free on that path. idZMQ_Printf holds a pointer to the next client
+// while its own Com_Printf calls back into it, and if that client fails too, the inner call frees
+// it. So two dead clients next to each other in the engine's map can crash the server. Without
+// the timeout they hang it instead.
 //
-// ZMQ_SNDTIMEO on the socket bounds that wait. After it the send fails with EAGAIN, and the
-// engine's own path takes over: the client is dropped from the list, the disconnect line is
-// printed, and the next line goes to the clients still there. Nothing of the engine is
-// patched; only one socket option changes.
+// czmq and libzmq have no symbols in qzeroded, so we find both by pattern. The socket is the
+// global idZMQ_Printf reads first, and zmq_setsockopt is the call in zsock_set_router_mandatory.
+// pyzmq loads its own libzmq, so our pointer is static and can't shadow the one it exports.
 //
-// Neither czmq nor libzmq has symbols in qzeroded. The socket comes from the global the
-// broadcast loads first (a zsock_t*, whose libzmq handle sits after the czmq tag), and
-// zmq_setsockopt from the call inside czmq's zsock_set_router_mandatory. Both are only read
-// here, never hooked. The pointer stays static on purpose: pyzmq's libzmq is loaded into the
-// same process and exports zmq_setsockopt, and a global of ours by that name could shadow it.
-//
-// The option is applied from the game thread, the one thread that uses the socket, and again
-// whenever the engine replaces the socket or the cvar changes.
+// zmq sockets aren't thread-safe. RconSend_Frame sets the option on the game thread, where most
+// rcon output comes from, but console_print from a Python worker reaches idZMQ_Printf too, and
+// its send can race the game thread's setsockopt or sends.
 
 #include <errno.h>
 #include <stddef.h>
@@ -80,15 +89,20 @@ void RconSend_Resolve(module_info_t* module) {
     DebugPrint("rcon zsock: %p, zmq_setsockopt: %p\n", (void*)rcon_zsock, (void*)rcon_zmq_setsockopt);
 }
 
-void RconSend_Frame(void) {
-    if (!rcon_zsock) {
+void RconSend_Init(void) {
+    if (!Cvar_Get) {
         return;
     }
-    // Milliseconds the game thread may wait on one rcon client before the engine drops it.
-    // -1 is the engine's own behaviour (wait for ever), 0 drops a client the moment its
-    // queue is full.
-    if (!sv_rconSendTimeout) {
-        sv_rconSendTimeout = Cvar_Get("sv_rconSendTimeout", "250", CVAR_ARCHIVE);
+    // Milliseconds the game thread may wait on one rcon client before the engine drops it. -1
+    // waits for ever, as the engine does on its own, and 0 drops a client as soon as its pipe is
+    // full. Keep it well above a slow client's round trip: idZMQ_Frame takes the next message
+    // from a dropped client as a new connection and throws its command away.
+    sv_rconSendTimeout = Cvar_Get("sv_rconSendTimeout", "1000", CVAR_ARCHIVE);
+}
+
+void RconSend_Frame(void) {
+    if (!rcon_zsock || !sv_rconSendTimeout) {
+        return;
     }
 
     // NULL with zmq_rcon_enable 0, or between the engine closing the socket and opening the next.
@@ -108,7 +122,7 @@ void RconSend_Frame(void) {
     } else {
         DebugPrint("WARNING: rcon: setting the send timeout failed: %s\n", strerror(errno));
     }
-    // Recorded either way, so a failure is reported once and not every frame.
+    // Recorded either way, so a failure is reported once.
     applied_handle = handle;
     applied_count  = sv_rconSendTimeout->modificationCount;
 }

@@ -20,17 +20,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
-// The protocol-91 delta field tables. THE wire order: field i in this array is
-// bit i of the delta record, so a reordering silently corrupts every demo
-// rather than failing to build. Transcribed field-for-field from wolfcamql's
-// qcommon/msg.c entityStateFieldsQldm91[] / playerStateFieldsQldm91[] - the
-// tables the engine that plays these files uses - and independently cross-
-// checked against uberdemotools' own EntityStateFields91/PlayerStateFields91,
-// which agree entry for entry. Both are 58 entries long.
+// The protocol-91 delta field tables. Field i is bit i of the delta record, so
+// reordering them still builds but corrupts every demo. Copied from wolfcamql's
+// qcommon/msg.c (entityStateFieldsQldm91 / playerStateFieldsQldm91) and checked
+// against uberdemotools' tables, which match entry for entry. 58 entries each.
 //
-// "bits == 0" means the field is a float on the wire (13-bit biased integer or
-// a full 32-bit float); anything else is that many bits of integer, negative
-// meaning the reader sign-extends.
+// bits == 0 is a float (a 13-bit biased integer or a full 32-bit float). With a
+// negative width we sign-extend on read.
 
 #include <stddef.h>
 

@@ -1,7 +1,23 @@
-// democut - public implementation of demo_scan / demo_index / demo_cut.
-// See democut.h for the contract, the clock and the failure modes.
-//
-// GPLv2, same as minqlxtended.
+/*
+Copyright (C) 2026 alexeytihomirov
+Copyright (C) 2026 Thomas Jones <me@thomasjones.id.au>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// demo_scan, demo_index and demo_cut. See democut.h for the contract, the clock and the failure
+// modes.
 
 #include "democut.h"
 
@@ -26,9 +42,8 @@ typedef struct {
     int pendingLive;
     int seenArm;
 
-    // First snapshot of the clock epoch being walked right now: its block
-    // sequence and its server time. Re-seeded at every backward clock jump, so
-    // when arm_ms is found these describe the epoch the arm instant lives in.
+    // Block sequence and server time of the first snapshot in the current clock epoch. Reset at
+    // every backward clock jump, so they hold arm_ms's epoch when arm_ms is found.
     int epochSeq;
     int epochMs;
 
@@ -56,10 +71,8 @@ static void dc_err(char *err_buf, int err_buf_len, const char *fmt, ...) {
     va_end(ap);
 }
 
-// Returns 1 when a raw config string value carries "\time\0" exactly - QL's
-// "the match is in progress" marker. Returns 0 for any other "\time\" value and
-// for a value with no "\time\" key at all. See DEMO_CS_WARMUP_INDEX in
-// democut.h for the three values this key actually takes.
+// 1 when a config string value has exactly "\time\0", QL's "match in progress" marker. 0 for any
+// other "\time\" value or none. See DEMO_CS_WARMUP_INDEX in democut.h.
 static int dc_cs_time_is_match_live(const char *cs) {
     static const char key[] = "\\time\\";
     if (cs == NULL) {
@@ -101,7 +114,8 @@ static void dc_on_gamestate(dc_parser_t *p, void *user) {
     dc_scan_state_t *st = (dc_scan_state_t *)user;
     st->scan->gamestate_count++;
     if (st->scan->gamestate_count == 1) {
-        st->scan->client_num = p->inClientNum;
+        st->scan->client_num     = p->inClientNum;
+        st->scan->gamestate_live = dc_cs_time_is_match_live(p->configStrings[DEMO_CS_WARMUP_INDEX]);
     }
 }
 
@@ -121,9 +135,8 @@ static void dc_on_command(dc_parser_t *p, int seq, const char *text, int csIndex
         return;
     }
     if (dc_cs_time_is_match_live(csValue)) {
-        // Commands are parsed before the snapshot inside one server message, so
-        // a config string update seen here is already in effect for this
-        // message's own snapshot - which is the one whose time gets reported.
+        // Commands come before the snapshot in a server message, so this update already applies
+        // to this message's snapshot, and that's the time we report.
         st->pendingLive = 1;
     }
 }
@@ -146,15 +159,12 @@ static void dc_on_snapshot(dc_parser_t *p, const dc_snapshot_t *snap, void *user
         st->epochSeq = st->curSeq; // a new clock epoch starts on this snapshot
         st->epochMs  = t;
         s->clock_resets++;
-        // arm_ms already set means this backward jump sits inside
-        // [arm_ms, ...] - the exact region a cut would be asked to select from.
-        // A jump still ahead of arm_ms is stale, pre-arm data the cut discards
-        // regardless and must not veto it.
+        // With arm_ms set, this jump is inside the range a cut would select from. A jump before
+        // arm_ms is in stale data the cut drops anyway, so it doesn't count.
         if (s->arm_ms >= 0) {
             s->clock_resets_since_arm++;
         }
-        // Same reasoning, for a caller that cuts from live_ms instead of arm_ms
-        // (demo_match.c's trim-only path, which has no arm instant).
+        // The same for a cut from live_ms.
         if (s->live_ms >= 0) {
             s->clock_resets_since_live++;
         }
@@ -179,7 +189,7 @@ static void dc_on_snapshot(dc_parser_t *p, const dc_snapshot_t *snap, void *user
 }
 
 // collectRows != 0 turns on the per-snapshot index rows.
-static int dc_walk(const char *who, const char *in_path, int arm_seq, demo_scan_t *out,
+static int dc_walk(const char *who, const char *in_path, long long max_bytes, int arm_seq, demo_scan_t *out,
                    dc_scan_state_t *st, int collectRows, dc_parser_t *parser,
                    char *err_buf, int err_buf_len) {
     FILE *fp          = NULL;
@@ -210,6 +220,17 @@ static int dc_walk(const char *who, const char *in_path, int arm_seq, demo_scan_
     st->collectRows = collectRows;
 
     fp = fopen(in_path, "rb");
+    if (fp == NULL && max_bytes >= 0) {
+        // A capture still recording is read as "<name>.part", and the writer renames it to
+        // <name> when it ends.
+        char final[1024];
+        const size_t n = strlen(in_path);
+        if (n > 5 && n - 5 < sizeof(final) && !strcmp(in_path + n - 5, ".part")) {
+            memcpy(final, in_path, n - 5);
+            final[n - 5] = '\0';
+            fp           = fopen(final, "rb");
+        }
+    }
     if (fp == NULL) {
         dc_err(err_buf, err_buf_len, "%s: cannot open %s", who, in_path);
         return 1;
@@ -231,11 +252,17 @@ static int dc_walk(const char *who, const char *in_path, int arm_seq, demo_scan_
         const long long msgOff = filePos;
         int32_t header[2];
 
+        if (max_bytes >= 0 && msgOff + 8 > max_bytes) {
+            break; // the limit ends the file here, like a short read
+        }
         if (fread(header, sizeof(int32_t), 2, fp) != 2) {
             break; // clean end of file, or a capture truncated by a crash
         }
         if (header[0] == -1 && header[1] == -1) {
             break; // the writer's explicit end-of-demo marker
+        }
+        if (header[0] == 0 && header[1] == 0) {
+            break; // zeros, as a file can end after a power cut: keep what we have
         }
         const int seq = (int)header[0];
         const int len = (int)header[1];
@@ -243,6 +270,9 @@ static int dc_walk(const char *who, const char *in_path, int arm_seq, demo_scan_
             dc_err(err_buf, err_buf_len, "%s: bad block length %d at message %d in %s", who, len,
                    out->message_count, in_path);
             rc = 1;
+            break;
+        }
+        if (max_bytes >= 0 && msgOff + 8 + len > max_bytes) {
             break;
         }
         if (fread(buffer, 1, (size_t)len, fp) != (size_t)len) {
@@ -284,11 +314,7 @@ static int dc_walk(const char *who, const char *in_path, int arm_seq, demo_scan_
     return rc;
 }
 
-// ---------------------------------------------------------------------------
-// demo_scan
-// ---------------------------------------------------------------------------
-
-static int dc_scan_common(const char *who, const char *in_path, int arm_seq, demo_scan_t *out,
+static int dc_scan_common(const char *who, const char *in_path, long long max_bytes, int arm_seq, demo_scan_t *out,
                           dc_scan_state_t *st, int collectRows, char *err_buf, int err_buf_len) {
     memset(st, 0, sizeof(*st));
     if (in_path == NULL || out == NULL) {
@@ -302,7 +328,7 @@ static int dc_scan_common(const char *who, const char *in_path, int arm_seq, dem
         return 1;
     }
 
-    int rc = dc_walk(who, in_path, arm_seq, out, st, collectRows, parser, err_buf, err_buf_len);
+    int rc = dc_walk(who, in_path, max_bytes, arm_seq, out, st, collectRows, parser, err_buf, err_buf_len);
     dc_parser_destroy(parser);
 
     if (rc == 0 && out->snapshot_count == 0) {
@@ -313,16 +339,13 @@ static int dc_scan_common(const char *who, const char *in_path, int arm_seq, dem
     return rc;
 }
 
-int demo_scan(const char *in_path, int arm_seq, demo_scan_t *out, char *err_buf, int err_buf_len) {
+int demo_scan(const char *in_path, long long max_bytes, int arm_seq, demo_scan_t *out, char *err_buf,
+              int err_buf_len) {
     dc_scan_state_t st;
-    const int rc = dc_scan_common("demo_scan", in_path, arm_seq, out, &st, 0, err_buf, err_buf_len);
+    const int rc = dc_scan_common("demo_scan", in_path, max_bytes, arm_seq, out, &st, 0, err_buf, err_buf_len);
     free(st.rows);
     return rc;
 }
-
-// ---------------------------------------------------------------------------
-// demo_index
-// ---------------------------------------------------------------------------
 
 int demo_index(const char *in_path, demo_index_result_t *out, char *err_buf, int err_buf_len) {
     dc_scan_state_t st;
@@ -336,10 +359,9 @@ int demo_index(const char *in_path, demo_index_result_t *out, char *err_buf, int
     }
     memset(out, 0, sizeof(*out));
 
-    // arm_seq is -1: arm_ms/live_ms are a property of the RAW capture (the
-    // sequence number the capture side stamped), not of a finalised file, and
-    // the index is only ever built for finalised files.
-    const int rc = dc_scan_common("demo_index", in_path, -1, &out->scan, &st, 1, err_buf, err_buf_len);
+    // arm_seq is -1. arm_ms/live_ms only make sense on a raw capture, and we only index finished
+    // files.
+    const int rc = dc_scan_common("demo_index", in_path, -1, -1, &out->scan, &st, 1, err_buf, err_buf_len);
     if (rc != 0) {
         free(st.rows);
         memset(out, 0, sizeof(*out));
@@ -350,10 +372,8 @@ int demo_index(const char *in_path, demo_index_result_t *out, char *err_buf, int
     out->count         = st.rowCount;
     out->delta_unknown = 0;
 
-    // Belt and braces: the rows come off the same callback as snapshot_count in
-    // the same walk, so a mismatch is impossible without a code change - which
-    // is exactly when a caller most wants to be told rather than to ship a
-    // silently short index.
+    // The rows and snapshot_count come off the same callback, so this only trips if a code change
+    // breaks that. It stops a short index from being published.
     if (out->count != out->scan.snapshot_count) {
         dc_err(err_buf, err_buf_len, "demo_index: collected %d row(s) but counted %d snapshot(s) in %s",
                out->count, out->scan.snapshot_count, in_path);
@@ -372,46 +392,17 @@ void demo_index_free(demo_index_result_t *out) {
     out->count = 0;
 }
 
-// ---------------------------------------------------------------------------
-// demo_cut
-// ---------------------------------------------------------------------------
-
-// UDT's FormatTimeForFileName: minutes unpadded, seconds zero-padded to two.
-// Kept identical so an operator grepping older logs still recognises the name.
-static void dc_format_time(char *out, size_t out_len, int timeMs) {
-    const char *sign = "";
-    if (timeMs < 0) {
-        timeMs = -timeMs;
-        sign   = "-";
-    }
-    const int secondsTotal = timeMs / 1000;
-    const int minutes      = secondsTotal / 60;
-    const int seconds      = secondsTotal - (minutes * 60);
-    snprintf(out, out_len, "%s%d%02d", sign, minutes, seconds);
-}
-
-static void dc_file_stem(const char *path, char *out, size_t out_len) {
-    const char *sep  = strrchr(path, '/');
-    const char *leaf = sep ? sep + 1 : path;
-    snprintf(out, out_len, "%s", leaf);
-    char *dot = strrchr(out, '.');
-    if (dot != NULL && dot != out) {
-        *dot = '\0';
-    }
-}
-
-int demo_cut(const char *in_path, const char *out_folder, int start_ms, int end_ms, int start_seq,
-             char *err_buf, int err_buf_len) {
+int demo_cut(const char *in_path, long long max_bytes, const char *out_path, int start_ms, int end_ms,
+             int start_seq, char *err_buf, int err_buf_len) {
     if (err_buf && err_buf_len > 0) {
         err_buf[0] = '\0';
     }
-    if (in_path == NULL || out_folder == NULL) {
+    if (in_path == NULL || out_path == NULL) {
         dc_err(err_buf, err_buf_len, "demo_cut: NULL argument");
         return 1;
     }
 
-    // The end_ms = -1 trap, made loud on purpose: see democut.h. A window that
-    // selects nothing used to come back as success with an empty output folder.
+    // This catches end_ms = -1; see democut.h.
     if (start_ms >= end_ms) {
         dc_err(err_buf, err_buf_len,
                "invalid range: start_ms (%d) must be < end_ms (%d); note end_ms=-1 does NOT mean "
@@ -420,58 +411,44 @@ int demo_cut(const char *in_path, const char *out_folder, int start_ms, int end_
         return 1;
     }
 
-    char stem[512];
-    char startText[32];
-    char endText[32];
-    char outPath[1024];
-
-    dc_file_stem(in_path, stem, sizeof(stem));
-    dc_format_time(startText, sizeof(startText), start_ms);
-    dc_format_time(endText, sizeof(endText), end_ms);
-
-    const int written = snprintf(outPath, sizeof(outPath), "%s/%s_CUT_%s_%s.dm_91", out_folder, stem,
-                                 startText, endText);
-    if (written <= 0 || (size_t)written >= sizeof(outPath)) {
-        dc_err(err_buf, err_buf_len, "demo_cut: output path too long for %s in %s", in_path, out_folder);
-        return 1;
-    }
-
     dc_parser_t *parser = dc_parser_create();
     if (parser == NULL) {
         dc_err(err_buf, err_buf_len, "demo_cut: out of memory");
         return 1;
     }
-    dc_parser_set_cut(parser, start_ms, end_ms, start_seq, outPath);
+    if (strlen(out_path) >= sizeof(parser->outPath)) {
+        dc_parser_destroy(parser);
+        dc_err(err_buf, err_buf_len, "demo_cut: output path too long: %s", out_path);
+        return 1;
+    }
+    dc_parser_set_cut(parser, start_ms, end_ms, start_seq, out_path);
 
     demo_scan_t scan;
     dc_scan_state_t st;
-    int rc = dc_walk("demo_cut", in_path, -1, &scan, &st, 0, parser, err_buf, err_buf_len);
+    int rc = dc_walk("demo_cut", in_path, max_bytes, -1, &scan, &st, 0, parser, err_buf, err_buf_len);
     const int outMessages  = parser->outMessageCount;
     const int outSnapshots = parser->outSnapshotCount;
+    const int outCreated   = parser->outCreated;
     free(st.rows);
     dc_parser_destroy(parser);
 
-    if (rc != 0) {
-        remove(outPath);
-        return rc;
-    }
-    if (outMessages == 0) {
+    if (rc == 0 && outMessages == 0) {
         dc_err(err_buf, err_buf_len,
                "demo_cut: window [%d,%d] (from seq %d) selected no message of %s (its own range is "
                "[%d,%d], %d snapshot(s), %d gamestate(s))",
                start_ms, end_ms, start_seq, in_path, scan.first_ms, scan.last_ms, scan.snapshot_count,
                scan.gamestate_count);
-        remove(outPath);
-        return 1;
-    }
-    if (outSnapshots == 0) {
-        // A gamestate with nothing after it is a file the engine opens and then
-        // sits on forever. Treat it as a failed cut rather than shipping it.
+        rc = 1;
+    } else if (rc == 0 && outSnapshots == 0) {
+        // The engine opens a gamestate with nothing after it and sits there forever, so this is a
+        // failed cut.
         dc_err(err_buf, err_buf_len,
                "demo_cut: window [%d,%d] (from seq %d) of %s produced a gamestate but no snapshot",
                start_ms, end_ms, start_seq, in_path);
-        remove(outPath);
-        return 1;
+        rc = 1;
     }
-    return 0;
+    if (rc != 0 && outCreated) {
+        remove(out_path);
+    }
+    return rc;
 }

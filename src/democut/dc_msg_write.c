@@ -21,9 +21,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 // Write half of the .dm_91 message bitstream: id Tech 3's MSG_Write* for the
-// Huffman path only, plus the protocol-91 delta encoders. Exact mirror of
-// dc_msg_read.c - the two must be edited together or a re-encoded message stops
-// decoding.
+// Huffman path, plus the protocol-91 delta encoders. Change it together with
+// dc_msg_read.c or re-encoded messages stop decoding.
 
 #include "dc_msg.h"
 #include "dc_huffman.h"
@@ -52,8 +51,8 @@ void dc_msg_write_bits(dc_msg_t *msg, int value, int bits) {
             msg->overflowed = 1;
             return;
         }
-        // The coder's own single-bit write, inlined - mirror of the read side
-        // in dc_msg_read.c, including "zero the byte this write starts".
+        // dc_add_bit inlined, like the read in dc_msg_read.c. A byte gets
+        // zeroed when this write starts it.
         for (i = 0; i < nbits; i++) {
             const int byteIndex = msg->bit >> 3;
             if ((msg->bit & 7) == 0) {
@@ -106,18 +105,17 @@ static void dc_write_string_common(dc_msg_t *msg, const char *s, char *scratch, 
     }
     l = (int)strlen(s);
     if (l >= size) {
-        // Longer than the protocol allows: the engine drops it to an empty
-        // string rather than truncating, so do the same instead of shipping
-        // half a configstring.
+        // Too long for the protocol. The engine writes an empty string in this
+        // case, so we do too.
         dc_msg_write_data(msg, "", 1);
         return;
     }
     memcpy(scratch, s, (size_t)l);
     scratch[l] = '\0';
     for (i = 0; i < l; i++) {
-        // Protocol 91 keeps bytes >127 (UTF-8 names); only '%' is rewritten.
-        // Same rule dc_msg_read.c applies on the way in, so a string that came
-        // out of a real message goes back in unchanged.
+        // Protocol 91 keeps bytes over 127 (UTF-8 names) and only rewrites '%',
+        // the same as dc_msg_read.c, so a string read from a real message goes
+        // back in unchanged.
         if (scratch[i] == '%') {
             scratch[i] = '.';
         }

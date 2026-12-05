@@ -20,11 +20,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
-// The .dm_91 message bitstream, split into a read half (dc_msg_read.c) and a
-// write half (dc_msg_write.c) that share this one buffer type. Ported from id
-// Tech 3's qcommon/msg.c, keeping only the Huffman-coded ("bitstream") path -
-// a demo file never contains an out-of-band message, so the whole oob branch
-// upstream carries is deliberately absent rather than stubbed.
+// The .dm_91 message bitstream, read in dc_msg_read.c and written in
+// dc_msg_write.c. Ported from id Tech 3's qcommon/msg.c with only the
+// Huffman-coded path, since a demo file never holds an out-of-band message.
 
 #ifndef DC_MSG_H
 #define DC_MSG_H
@@ -53,8 +51,8 @@ int dc_msg_read_byte(dc_msg_t *msg);
 int dc_msg_read_short(dc_msg_t *msg);
 int dc_msg_read_long(dc_msg_t *msg);
 void dc_msg_read_data(dc_msg_t *msg, void *data, int len);
-// Both return a pointer to a per-thread static buffer, valid until the next
-// call on this thread - same contract id Tech 3's MSG_ReadString has.
+// Both return a static buffer, one per thread, that's good until the next call
+// on that thread. Same contract as id Tech 3's MSG_ReadString.
 const char *dc_msg_read_string(dc_msg_t *msg);
 const char *dc_msg_read_big_string(dc_msg_t *msg);
 

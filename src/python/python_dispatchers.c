@@ -545,63 +545,6 @@ void KamikazeUseDispatcher(int client_id) {
     DispatcherRelease(gstate);
 }
 
-void DemoRecordingStartedDispatcher(int slot, const char* path, const char* name) {
-    if (!demo_recording_started_handler) {
-        return; // No registered handler.
-    }
-
-    PyGILState_STATE gstate = PyGILState_Ensure();
-
-    PyObject* argv[] = {
-        PyLong_FromLong(slot),
-        FromEngine(path),
-        FromEngine(name),
-    };
-    PyObject* result = CallHandler(&demo_recording_started_handler, argv, 3);
-
-    if (result == NULL) {
-        DebugError("CallHandler() returned NULL.\n", __FILE__, __LINE__, __func__);
-    }
-    Py_XDECREF(result);
-    DispatcherRelease(gstate);
-}
-
-// Called from demo_finalize_main() (demo_match.c), a dedicated pthread-created
-// finalize thread - not the game thread, not upstream's demo writer thread.
-// PyGILState_Ensure()/DispatcherRelease() are CPython's own sanctioned mechanism
-// for calling into Python from any OS thread Python didn't create itself, so this
-// call is exactly as safe here as it is on the game thread; no frame-queue or
-// marshaling back to the game thread is needed.
-//
-// The constraint that DOES exist lands on the Python-side handler: since this can
-// fire concurrently with game-thread activity for a later, unrelated match,
-// handlers of demo_match_finalized must not read live GAME-THREAD state - anything
-// that walks the game module: minqlxtended.players(), Player objects,
-// Entity/GameClient, client_t fields.
-//
-// The match_id argument and cvar reads (minqlxtended.get_cvar) ARE safe: a cvar is
-// a stable process-wide string rather than per-frame game state, which is what lets
-// a consumer (an archiving plugin, say) resolve fs_homepath/sv_demoDir from this
-// handler.
-void DemoMatchFinalizedDispatcher(const char* match_id) {
-    if (!demo_match_finalized_handler) {
-        return; // No registered handler.
-    }
-
-    PyGILState_STATE gstate = PyGILState_Ensure();
-
-    PyObject* argv[] = {
-        FromEngine(match_id),
-    };
-    PyObject* result = CallHandler(&demo_match_finalized_handler, argv, 1);
-
-    if (result == NULL) {
-        DebugError("CallHandler() returned NULL.\n", __FILE__, __LINE__, __func__);
-    }
-    Py_XDECREF(result);
-    DispatcherRelease(gstate);
-}
-
 void KamikazeExplodeDispatcher(int client_id, int is_used_on_demand) {
     if (!kamikaze_explode_handler) {
         return; // No registered handler.
@@ -656,6 +599,35 @@ void DemoFinishedDispatcher(int client_id, const char* path, long bytes, int dis
     Py_XDECREF(result);
 
     PROF_END(PROF_DEMO_FINISHED, t_work);
+    DispatcherRelease(gstate);
+}
+
+// Called from the frame hook, on the game thread. path is empty when the flush failed.
+void DemoFlushedDispatcher(int client_id, const char* path, long bytes, int failed) {
+    if (!demo_flushed_handler) {
+        return; // No registered handler.
+    }
+
+    PROF_BEGIN(t_gil);
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PROF_END(PROF_GIL_WAIT, t_gil);
+    PROF_BEGIN(t_work);
+
+    PyObject* argv[] = {
+        PyLong_FromLong(client_id),
+        path[0] ? FromEngine(path) : Py_NewRef(Py_None),
+        PyLong_FromLong(bytes),
+        Py_NewRef(failed ? Py_True : Py_False),
+    };
+    PyObject* result = CallHandler(&demo_flushed_handler, argv, 4);
+
+    if (result == NULL) {
+        DebugError("CallHandler() returned NULL.\n",
+                   __FILE__, __LINE__, __func__);
+    }
+    Py_XDECREF(result);
+
+    PROF_END(PROF_DEMO_FLUSHED, t_work);
     DispatcherRelease(gstate);
 }
 

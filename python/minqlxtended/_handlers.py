@@ -971,21 +971,21 @@ def handle_demo_finished(client_id, path, size, discarded, failed):
         minqlxtended.log_exception()
         return True
 
+def handle_demo_flushed(client_id, path, size, failed):
+    """Called once the demo writer has flushed a segment that is still recording.
 
-def handle_demo_recording_started(slot, path, name):
-    try:
-        return minqlxtended.EVENT_DISPATCHERS["demo_recording_started"].dispatch(
-            int(slot), path, name)
-    except:
-        minqlxtended.log_exception()
-        return True
+    :param client_id: The client slot the demo is being recorded from.
+    :type client_id: int
+    :param path: The ``.part`` file being written, or None if the flush failed.
+    :type path: str | None
+    :param size: How many bytes at the start of ``path`` are a whole demo.
+    :type size: int
+    :param failed: True if the segment had closed by then or the writer hit an error.
+    :type failed: bool
 
-def handle_demo_match_finalized(match_id):
-    # Runs off the game thread (dedicated finalize thread - see demo_match.c's
-    # demo_finalize_main()). Do not add live game-thread state reads here
-    # (players(), Player, Entity/GameClient, client_t); cvar reads are fine.
+    """
     try:
-        return minqlxtended.EVENT_DISPATCHERS["demo_match_finalized"].dispatch(match_id)
+        return minqlxtended.EVENT_DISPATCHERS["demo_flushed"].dispatch(client_id, path, size, failed)
     except:
         minqlxtended.log_exception()
         return True
@@ -1095,8 +1095,7 @@ def register_handlers():
     minqlxtended.register_handler("kamikaze_explode", handle_kamikaze_explode)
 
     minqlxtended.register_handler("demo_finished", handle_demo_finished)
-    minqlxtended.register_handler("demo_recording_started", handle_demo_recording_started)
-    minqlxtended.register_handler("demo_match_finalized", handle_demo_match_finalized)
+    minqlxtended.register_handler("demo_flushed", handle_demo_flushed)
     minqlxtended.register_handler("demo_stream", handle_demo_stream)
 
     minqlxtended.register_handler("player_death", handle_player_death)

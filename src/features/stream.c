@@ -1365,6 +1365,16 @@ void Stream_Block(int slot, int seq, int is_gamestate, client_t *client, const u
     }
 }
 
+void Stream_CatchupBlock(int slot, int seq, const unsigned char *data, uint32_t len) {
+    if (slot < 0 || slot >= MAX_STREAM_CLIENTS || !stream_active[slot]) {
+        return;
+    }
+    stream_rec_hdr_t hdr = {STREAM_REC_BLOCK, slot, seq, stream_gen[slot], 0, len};
+    if (stream_put(&hdr, data) != 0) {
+        stream_note_drop(slot, seq, SGR_RING_FULL);
+    }
+}
+
 void Stream_ClientDisconnect(int slot) {
     if (slot < 0 || slot >= MAX_STREAM_CLIENTS) {
         return;
@@ -1654,7 +1664,7 @@ static void stream_publish_serverinfo(int serverid) {
 // 0 when keyframes are off, else the interval in ms.
 static uint64_t stream_keyframe_ms(void) {
     if (!sv_demoStreamKeyframeSec) {
-        return 10 * 1000;
+        return 0;
     }
     if (sv_demoStreamKeyframeSec->integer <= 0) {
         return 0;
@@ -1662,8 +1672,9 @@ static uint64_t stream_keyframe_ms(void) {
     return (uint64_t)cvar_clamped(sv_demoStreamKeyframeSec, 10, 2, 60) * 1000;
 }
 
-// A relay can start a viewer only at a full snapshot. This bounds how far back the last one is by
-// arming the same resync flag a gap does; stream_force_resyncs spends the per-frame budget on it.
+// A relay can only start a viewer at a full snapshot. When a slot hasn't sent one for the
+// interval we set the same resync flag a gap does, and stream_force_resyncs sends them at its
+// per-frame rate.
 static void stream_arm_keyframes(void) {
     if (!svs || !svs->clients || !sv_maxclients) {
         return;
@@ -1679,7 +1690,7 @@ static void stream_arm_keyframes(void) {
         return;
     }
     if (stream_shedding) {
-        return; // a full snapshot is the largest message; do not add one while behind
+        return; // a full snapshot is the largest message; don't add one while we're behind
     }
     int limit = sv_maxclients->integer;
     if (limit > MAX_STREAM_CLIENTS) {
@@ -1894,8 +1905,9 @@ void Stream_Init(void) {
     sv_demoStreamResync         = Cvar_Get("sv_demoStreamResync", "1", CVAR_ARCHIVE);
     sv_demoStreamResyncPerFrame = Cvar_Get("sv_demoStreamResyncPerFrame", "1", CVAR_ARCHIVE);
     // Forces a full snapshot on each streamed POV at least this often, so a relay can start late
-    // viewers. 0 is off, otherwise 2..60 seconds. No effect with sv_demoStreamResync 0.
-    sv_demoStreamKeyframeSec = Cvar_Get("sv_demoStreamKeyframeSec", "10", CVAR_ARCHIVE);
+    // viewers. 0 is off, otherwise 2..60 seconds; no effect with sv_demoStreamResync 0. Off by
+    // default, since each one is a fragmented message and a visible pause for that client.
+    sv_demoStreamKeyframeSec = Cvar_Get("sv_demoStreamKeyframeSec", "0", CVAR_ARCHIVE);
 
     // Tells a player the server streams. The host and token stay out of it.
     sv_demoStreaming = Cvar_Get("sv_demoStreaming", "0", CVAR_SERVERINFO | CVAR_ROM);

@@ -20,24 +20,18 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
-// Adaptive-Huffman coder from id Tech 3's qcommon/huffman.c, used here exactly
-// the way the engine uses it for network/demo messages: the tree is built ONCE
-// by replaying the static msg_hData frequency table through addRef, and then
-// never updated again, so it behaves as a fixed code. Every .dm_91 in
-// existence was written with this tree; reproducing it bit-for-bit is what lets
-// this cutter re-encode a message the client will still accept.
-//
-// Ported rather than linked because minqlxtended is a plain C shared object
-// injected into the Quake Live server: it has no id Tech 3 sources of its own,
-// and the host process's own copies of these symbols must not be interposed
-// (hence the dc_ prefix on everything with external linkage).
+// The adaptive Huffman coder from id Tech 3's qcommon/huffman.c, used the way
+// the engine uses it for messages: we build the tree once by feeding msg_hData
+// through addRef and never update it, so it's a fixed code. Every .dm_91 was
+// written with this tree, and it has to come out bit for bit the same or the
+// client won't accept what we re-encode.
 
 #include "dc_huffman.h"
 
 #include <string.h>
 
 // ---------------------------------------------------------------------------
-// The tree. Private to this file: callers only ever decode or encode a byte.
+// The tree, built once by dc_huff_init_static.
 // ---------------------------------------------------------------------------
 
 #define DC_HMAX          256
@@ -67,29 +61,22 @@ typedef struct {
 } dc_huff_t;
 
 // ---------------------------------------------------------------------------
-// The lookup tables derived from it, which are what the hot paths actually use.
+// Lookup tables for the hot paths. A .dm_91 is nothing but Huffman-coded bytes,
+// and walking the tree a bit at a time dominated the profile. We fill both
+// tables by walking the finished tree, so they always match it.
 //
-// Walking the tree one bit at a time is a dependent pointer chase per bit, and
-// a .dm_91 is nothing but Huffman-coded bytes - it dominated the profile. Both
-// tables are built once, from the finished tree, so the tree stays the single
-// source of truth and a table can never disagree with it: every entry is
-// written by walking the very code the tree defines.
+// Decode: indexed by the next DC_DECODE_BITS bits in read order (LSB first in
+// each byte). A code of length len fills the 2^(DC_DECODE_BITS - len) entries
+// it prefixes. A zero entry is a longer code, which takes the tree walk.
 //
-// DECODE: DC_DECODE_BITS bits of lookahead indexed directly. The bits come off
-// the wire LSB-first within each byte (dc_get_bit), so the index is simply the
-// next DC_DECODE_BITS bits in read order, and every code whose length is <=
-// DC_DECODE_BITS occupies the 2^(DC_DECODE_BITS - len) entries that share it as
-// a prefix. Entry 0 means "this prefix needs more than DC_DECODE_BITS bits" and
-// falls back to the tree walk, so rare deep symbols stay correct.
-//
-// ENCODE: the code and its length per symbol, so a byte is one shift and at
-// most five byte stores instead of a recursive climb to the root.
+// Encode: the code and its length per symbol, so writing a byte is a shift and
+// at most five byte stores.
 // ---------------------------------------------------------------------------
 
 #define DC_DECODE_BITS 11
 #define DC_DECODE_SIZE (1 << DC_DECODE_BITS)
-// Codes can be longer than the lookahead; this only has to hold the longest one
-// this tree produces, which is checked at build time.
+// Room for the longest code in the tree. A longer one would get no table entry
+// and go through the tree walk.
 #define DC_MAX_CODE_BITS 32
 
 typedef struct {
@@ -97,9 +84,9 @@ typedef struct {
     int len;           // 0 = no code (symbol absent from the tree)
 } dc_code_t;
 
-// id Tech 3 qcommon/msg.c msg_hData[256]: the symbol frequencies the static
-// message tree is built from. Verbatim - the tree, and therefore every
-// bitstream, changes if a single number here does.
+// msg_hData[256] from id Tech 3's qcommon/msg.c, copied verbatim: the symbol
+// frequencies we build the tree from. Change any number and every bitstream
+// changes with it.
 static const int dc_msg_hData[256] = {
      250315,   41193,    6292,    7106,    3730,    3750,    6110,   23283,
       33317,    6950,    7838,    9714,    9257,   17259,    3949,    1778,
@@ -135,18 +122,14 @@ static const int dc_msg_hData[256] = {
        1013,     805,    1008,     796,     996,    1057,   11457,   13504
 };
 
-// The engine keeps this bit cursor in a file-static, and add_bit/get_bit/send
-// all reach for it rather than threading it through. Kept, because every
-// function below is a faithful port and diverging here would be an easy place
-// to introduce an off-by-one; made thread-local so two threads encoding at once
-// cannot corrupt each other's cursor (the engine never needed that, this
-// library might).
+// The bit cursor add_bit, get_bit and send share. It's a file static like the
+// engine's so the port stays line for line, and thread-local so two threads
+// coding at once can't corrupt each other's cursor.
 static _Thread_local int dc_bloc = 0;
 
-// The sub-byte remainder a message carries uncompressed is read and written
-// inline by dc_msg_read.c / dc_msg_write.c - it is far too hot to route through
-// a call that saves and restores the coder's cursor per bit. What stays here is
-// only what the tree walk below needs.
+// Only the tree walk uses these. dc_msg_read.c and dc_msg_write.c inline the
+// same thing for the uncompressed sub-byte bits, which are too hot for a call
+// per bit.
 static void dc_add_bit(char bit, dc_byte *fout) {
     if ((dc_bloc & 7) == 0) {
         fout[(dc_bloc >> 3)] = 0;
@@ -392,9 +375,9 @@ static void dc_send(const dc_node_t *node, const dc_node_t *child, dc_byte *fout
 static void dc_huff_offset_transmit(const dc_huff_t *huff, int ch, dc_byte *fout, int *offset,
                                     int maxoffset) {
     if (ch < 0 || ch > DC_HMAX || huff->loc[ch] == NULL) {
-        // Impossible against the fully-populated static tree (every one of the
-        // 256 symbols has a non-zero frequency in dc_msg_hData), but a missing
-        // node would otherwise be a null dereference rather than a bad byte.
+        // Can't happen with the static tree, since all 256 symbols have a
+        // non-zero count in dc_msg_hData. We check so a missing node can't
+        // crash us.
         return;
     }
     dc_bloc = *offset;
@@ -407,10 +390,9 @@ static unsigned short dc_decodeLut[DC_DECODE_SIZE]; // (symbol << 4) | length, 0
 static dc_code_t dc_encodeTable[DC_HMAX + 1];
 static int dc_msgHuffReady = 0;
 
-// Walks the finished tree and records, for every leaf, the bit path that
-// reaches it - in the SAME order the coder emits and consumes those bits
-// (dc_send writes root-to-leaf, dc_get_bit reads them in that order), so bit i
-// of `code` is the i-th bit on the wire. Fills both tables from that one walk.
+// Walks the finished tree and records the path to every leaf, root first, the
+// order dc_send writes and dc_get_bit reads. Bit i of `code` is the i-th bit on
+// the wire. Fills both tables in the one walk.
 static void dc_build_tables(const dc_node_t *node, unsigned int code, int len) {
     if (node == NULL) {
         return;
@@ -421,9 +403,8 @@ static void dc_build_tables(const dc_node_t *node, unsigned int code, int len) {
             dc_encodeTable[node->symbol].len  = len;
 
             if (len <= DC_DECODE_BITS) {
-                // Every lookahead window that starts with this code decodes to
-                // this symbol; the remaining DC_DECODE_BITS - len bits belong to
-                // whatever follows and are simply not consumed.
+                // Every window that starts with this code decodes to this
+                // symbol. The bits after it belong to the next symbol.
                 const unsigned int step = 1u << len;
                 for (unsigned int i = code; i < DC_DECODE_SIZE; i += step) {
                     dc_decodeLut[i] = (unsigned short)((node->symbol << 4) | len);
@@ -438,8 +419,8 @@ static void dc_build_tables(const dc_node_t *node, unsigned int code, int len) {
     }
 }
 
-// Huff_Init's own seeding, for the single tree this file keeps: start with just
-// the NYT node, which every later addRef splits away from.
+// Huff_Init's setup for our one tree: start with just the NYT node, which each
+// new symbol's addRef splits.
 static void dc_huff_reset(dc_huff_t *huff) {
     memset(huff, 0, sizeof(*huff));
 
@@ -451,11 +432,9 @@ static void dc_huff_reset(dc_huff_t *huff) {
 }
 
 void dc_huff_init_static(void) {
-    // Racing callers would both build the same tree into the same memory, which
-    // is still not something to rely on, so serialise. pthread_once is not used
-    // to keep this file free of a -lpthread dependency of its own; the caller
-    // (demo_cut.c) already runs on one dedicated thread, and the guard is here
-    // only so a second caller cannot observe a half-built tree.
+    // Serialised so a second caller can't see a half-built tree, since plugins can
+    // call democut from several threads at once. We spin on our own flag to keep
+    // this file off -lpthread.
     static _Atomic int building = 0;
     if (dc_msgHuffReady) {
         return;
@@ -493,11 +472,10 @@ int dc_huff_decode_byte(const dc_byte *fin, int *offset, int maxoffset) {
     const int bloc = *offset;
     const int byteIndex = bloc >> 3;
 
-    // Fast path only when a whole 32-bit window is inside the buffer, which also
-    // guarantees at least 25 readable bits - more than any code the table
-    // answers for. Everything else (the last few bytes of a message, and any
-    // code longer than the lookahead) goes down the tree walk, which is the
-    // definition this table was built from.
+    // Fast path only when all four bytes of the window are inside the buffer.
+    // That leaves at least 25 bits after the shift, more than the table needs.
+    // The tail of a message and any code longer than DC_DECODE_BITS take the
+    // tree walk.
     if (byteIndex + 4 <= (maxoffset >> 3)) {
         const unsigned int window = ((unsigned int)fin[byteIndex]) | ((unsigned int)fin[byteIndex + 1] << 8) |
                                     ((unsigned int)fin[byteIndex + 2] << 16) |
@@ -523,18 +501,16 @@ void dc_huff_encode_byte(int ch, dc_byte *fout, int *offset, int maxoffset) {
     const dc_code_t code = dc_encodeTable[ch];
     const int bloc       = *offset;
 
-    // The slow path also owns the truncation behaviour (stop at maxoffset and
-    // leave the cursor one past it), so anything that would not fit whole is
-    // handed to it rather than half-written here.
+    // Anything that doesn't fit whole goes to the slow path, which handles
+    // truncation: it stops at maxoffset and leaves the cursor one past it.
     if (code.len > 0 && bloc + code.len <= maxoffset) {
         const int byteIndex = bloc >> 3;
         const int shift     = bloc & 7;
         const unsigned long long value = (unsigned long long)code.code << shift;
         const int byteCount            = (shift + code.len + 7) >> 3;
 
-        // Mirrors dc_add_bit exactly: the first byte is only zeroed when this
-        // write starts it, every later byte is started by this write and so is
-        // assigned rather than OR-ed.
+        // Same as dc_add_bit: we zero the first byte only if this write starts
+        // it, and every later byte is new, so we assign it.
         if (shift == 0) {
             fout[byteIndex] = (dc_byte)(value & 0xff);
         } else {

@@ -1,36 +1,42 @@
+/*
+Copyright (C) 2026 alexeytihomirov
+Copyright (C) 2026 Thomas Jones <me@thomasjones.id.au>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
 // Standalone harness for democut's reading side (demo_scan + demo_index).
 //
-// Build (from democut/):
-//     gcc -std=gnu11 -O2 -Wall -Wextra -o test_scan *.c
-//     # ...except the other harness, which has its own main():
-//     gcc -std=gnu11 -O2 -Wall -Wextra -o test_scan \
-//         test_scan.c democut.c dc_parser.c dc_msg_read.c dc_msg_write.c \
-//         dc_fields.c dc_huffman.c
+// Build from democut/, all on one line (leave out test_cut.c, which has its own main()):
+//     gcc -std=gnu11 -O2 -Wall -Wextra -o test_scan test_scan.c democut.c dc_parser.c
+//         dc_msg_read.c dc_msg_write.c dc_fields.c dc_huffman.c
 //
 // Usage:
-//     ./test_scan <demo.dm_91> [arm_seq]        human-readable
-//     ./test_scan --json <demo.dm_91> [arm_seq] one line of JSON
+//     ./test_scan [--json] [--limit bytes] <demo.dm_91> [arm_seq]
 //
-// The JSON form is what the UDT differ consumes: it prints exactly the fields
-// the acceptance criteria compare (first_ms/last_ms/snapshot_count and the
-// index's own rows), so "does the new cutter agree with the old one" is a
-// textual diff of two of these, not a judgement call.
+// --json prints one line of JSON for the UDT differ: the fields the acceptance criteria compare,
+// so two cutters can be compared with a plain text diff. --limit scans only the first <bytes>,
+// skips demo_index and the checks, and always prints JSON.
 //
-// Beyond printing, this runs the data-integrity checks that must hold for ANY
-// .dm_91, and exits non-zero if one fails:
-//
-//   1. demo_index()'s row count equals demo_scan()'s snapshot_count, and the
-//      two walks agree on first_ms/last_ms/gamestate_count. They come from one
-//      shared walker, so a disagreement means that walker grew a branch.
-//   2. Every row's byte offset is inside the file, offsets are strictly
-//      increasing, and off + 8 + len never runs past the end. This is the
-//      property a seeker depends on: the index is a byte map, and a row that
-//      points outside the file silently breaks playback rather than the index.
-//   3. No row reports delta = -1 ("could not be determined"). The value is read
-//      straight out of the decoded message now, so anything else is a bug.
-//   4. The first row of a file with no clock reset is a full snapshot
-//      (delta == 0) when the file is a cut output - reported, not enforced,
-//      because a raw capture legitimately starts mid-delta-chain.
+// Otherwise these checks run, and any failure exits non-zero:
+//   1. demo_index() and demo_scan() agree on the snapshot count, range, gamestate count, message
+//      count and client number. They share one walker.
+//   2. Every row sits inside the file (off + 8 + len included), offsets never go backwards and
+//      every length is positive. A seeker relies on this.
+//   3. delta_unknown is 0 and every delta is a real wire byte, 0 to 255.
+// A cut output's first row should also be a full snapshot (delta 0). That's printed, but a raw
+// capture can start mid-chain, so it isn't checked.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,10 +58,8 @@ static long long file_size(const char *path) {
     return n;
 }
 
-// The scalar fields come from the demo_scan() run (it is the only one given an
-// arm_seq, so arm_ms/live_ms/clock_resets_since_arm only exist there); the rows
-// come from demo_index(), which always walks with arm_seq = -1. Mixing them the
-// other way round silently prints -1 for every arm-derived field.
+// The scalar fields come from the demo_scan() run, the only one given arm_seq. The rows come from
+// demo_index(), which always uses arm_seq = -1. Swap them and every arm field prints -1.
 static void print_json(const char *path, const demo_scan_t *s, const demo_index_result_t *idx,
                        int arm_seq) {
     printf("{\"file\":\"%s\",\"arm_seq\":%d,", path, arm_seq);
@@ -68,7 +72,12 @@ static void print_json(const char *path, const demo_scan_t *s, const demo_index_
     printf("\"clock_resets_since_live\":%d,", s->clock_resets_since_live);
     printf("\"snapshot_count\":%d,\"message_count\":%d,\"client_num\":%d,", s->snapshot_count,
            s->message_count, s->client_num);
-    printf("\"delta_unknown\":%d,\"snapshots\":[", idx->delta_unknown);
+    printf("\"gamestate_live\":%d", s->gamestate_live);
+    if (!idx) {
+        printf("}\n"); // --limit: demo_index reads the whole file, so there are no rows to show
+        return;
+    }
+    printf(",\"delta_unknown\":%d,\"snapshots\":[", idx->delta_unknown);
     for (int i = 0; i < idx->count; i++) {
         const demo_snap_t *r = &idx->snaps[i];
         printf("%s{\"t\":%d,\"off\":%lld,\"len\":%d,\"delta\":%d}", i ? "," : "", r->t, r->off, r->len,
@@ -78,15 +87,21 @@ static void print_json(const char *path, const demo_scan_t *s, const demo_index_
 }
 
 int main(int argc, char **argv) {
-    int json    = 0;
-    int argBase = 1;
+    int json        = 0;
+    int argBase     = 1;
+    long long limit = -1;
 
-    if (argc > 1 && strcmp(argv[1], "--json") == 0) {
-        json    = 1;
-        argBase = 2;
+    for (; argBase < argc; argBase++) {
+        if (strcmp(argv[argBase], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[argBase], "--limit") == 0 && argBase + 1 < argc) {
+            limit = atoll(argv[++argBase]);
+        } else {
+            break;
+        }
     }
     if (argc <= argBase) {
-        fprintf(stderr, "usage: %s [--json] <demo.dm_91> [arm_seq]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--json] [--limit bytes] <demo.dm_91> [arm_seq]\n", argv[0]);
         return 2;
     }
 
@@ -95,9 +110,15 @@ int main(int argc, char **argv) {
 
     char err[512];
     demo_scan_t scan;
-    if (demo_scan(path, arm_seq, &scan, err, (int)sizeof(err)) != 0) {
+    if (demo_scan(path, limit, arm_seq, &scan, err, (int)sizeof(err)) != 0) {
         fprintf(stderr, "demo_scan failed: %s\n", err);
         return 1;
+    }
+    // demo_index has no limit, so the checks below don't apply. Compare this against a scan of a
+    // copy truncated to the same length.
+    if (limit >= 0) {
+        print_json(path, &scan, NULL, arm_seq);
+        return 0;
     }
 
     demo_index_result_t idx;
@@ -108,9 +129,8 @@ int main(int argc, char **argv) {
 
     int failures = 0;
 
-    // (1) the two entry points must describe the same file. demo_index runs the
-    // walk with arm_seq = -1, so arm_ms/live_ms are not comparable; everything
-    // else is.
+    // (1) Both should describe the same file. demo_index walks with arm_seq = -1, so we leave out
+    // the arm fields.
     if (idx.count != scan.snapshot_count) {
         fprintf(stderr, "FAIL: demo_index has %d row(s), demo_scan counted %d snapshot(s)\n", idx.count,
                 scan.snapshot_count);
@@ -158,7 +178,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    // (3) delta is always a real wire value now.
+    // (3) delta is always a real wire byte.
     if (idx.delta_unknown != 0) {
         fprintf(stderr, "FAIL: %d row(s) report delta = -1\n", idx.delta_unknown);
         failures++;

@@ -1,37 +1,44 @@
-// Message-level parser + re-encoder for .dm_91. See dc_parser.h.
+/*
+Copyright (C) 2026 alexeytihomirov
+Copyright (C) 2026 Thomas Jones <me@thomasjones.id.au>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Message-level parser and re-encoder for .dm_91. See dc_parser.h.
 //
-// This file is the one place where "what the cut keeps" is decided, and every
-// ordering decision in it is a deliberate copy of what uberdemotools did before
-// it, which is in turn id Tech 3's CL_Parse* with an output side attached. The
-// three that actually matter, and which a well-meaning cleanup would break:
+// This file decides what a cut keeps. Its ordering follows uberdemotools, which is id Tech 3's
+// CL_Parse* with an output side, and three parts of it have to stay as they are:
 //
-//  1. The window test runs at the END of a message, against _inServerTime -
-//     i.e. against the time of the snapshot this message just carried (or the
-//     last one, for a message that carries none). So the first message the cut
-//     writes is decided after its content has already been parsed, which is
-//     exactly why that first message's content is DROPPED and replaced by a
-//     synthesized gamestate: a .dm_91 must open on a gamestate, and the state
-//     to synthesize it from is only complete once that message has been read.
+//  1. The window test runs at the end of a message, against the time of the snapshot it just
+//     carried (or the last one, if it carried none). By then the first message to write has
+//     been parsed, so we drop its content and write a gamestate built from the state so far.
+//     A .dm_91 has to start with a gamestate.
 //
-//  2. Output messages keep their ORIGINAL sequence numbers. The snapshot delta
-//     chain is expressed as "this many messages back", so renumbering would
-//     silently repoint every delta. The gamestate therefore occupies the
+//  2. Output messages keep their original sequence numbers. Snapshot deltas count messages back,
+//     so renumbering would point every delta at the wrong frame. The gamestate takes the
 //     sequence number of the message it replaced.
 //
-//  3. Server command sequence numbers are renumbered from 0 (the synthesized
-//     gamestate takes 0). The client rejects a gap ("Server command overflow"),
-//     and the original numbers are mid-stream values with no relation to a
-//     freshly opened segment.
+//  3. Server command sequence numbers restart at 0, and the gamestate takes 0. The client
+//     rejects a gap ("Server command overflow").
 //
-// GPLv2, same as minqlxtended and the id Tech 3 code this derives from.
+// The id Tech 3 code this derives from is GPL version 2 or later.
 
 #include "dc_parser.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-#define DC_TOKEN_MAX   3
-#define DC_TOKEN_CHARS DC_BIG_INFO_STRING
 
 static void dc_set_err(dc_parser_t *p, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
@@ -60,10 +67,8 @@ static dc_snapshot_t *dc_client_snapshot(dc_parser_t *p, int index) {
     return &p->snapshots[index & DC_PACKET_MASK];
 }
 
-// Quake 3 command tokenizer: whitespace separated, a double quote opens a token
-// that runs to the next double quote (quotes stripped). Enough for the only
-// commands this file has to understand - "cs" and the "bcs0/1/2" chunks that
-// carry an oversized one.
+// Quake 3 command tokenizer: split on whitespace, and a double quote runs to the next one (quotes
+// stripped). That's enough for "cs" and the "bcs0/1/2" chunks of an oversized one.
 static int dc_tokenize(const char *text, char tokens[DC_TOKEN_MAX][DC_TOKEN_CHARS]) {
     int count = 0;
     const char *s = text;
@@ -176,10 +181,9 @@ void dc_parser_set_cut(dc_parser_t *p, int start_ms, int end_ms, int start_seq, 
     snprintf(p->outPath, sizeof(p->outPath), "%s", out_path);
 }
 
-// Resets everything a fresh gamestate invalidates. Mirrors UDT's
-// ResetForGamestateMessage with one deliberate omission: the CURRENT message's
-// own sequence number is left alone (UDT sets it to -1 here, mid-message, which
-// would stamp a nonsense header on a cut that opened on this very message).
+// Resets everything a new gamestate invalidates, the same as UDT's ResetForGamestateMessage except
+// for the current message's sequence number. UDT sets that to -1 mid-message, which would write a
+// bad header on a cut that opens on this message.
 static void dc_reset_for_gamestate(dc_parser_t *p) {
     p->inServerCommandSequence       = -1;
     p->inReliableSequenceAcknowledge = -1;
@@ -229,8 +233,7 @@ static void dc_write_gamestate(dc_parser_t *p) {
 
     for (int i = 0; i < DC_MAX_GENTITIES; i++) {
         const dc_entityState_t *newState = &p->baselines[i];
-        // Same "is this slot used at all" test the engine and UDT use: a
-        // baseline that is bit-for-bit the null state carries no information.
+        // Like the engine and UDT, skip a baseline that is bit-for-bit the null state.
         if (memcmp(&nullState, newState, sizeof(nullState)) == 0) {
             continue;
         }
@@ -309,10 +312,8 @@ static void dc_write_big_config_string_command(dc_parser_t *p, const char *csInd
     for (unsigned i = 0; i < outputChunks; ++i) {
         const char *bcsIdx = (i == 0) ? "0" : ((i == outputChunks - 1) ? "2" : "1");
         char chunk[DC_MAX_STRING_CHARS];
-        // Sized past MAX_STRING_CHARS so the compose below can never truncate:
-        // the chunk size is picked so the result fits, and the check after it
-        // turns a violated assumption into a dropped command rather than a
-        // half-written one on the wire.
+        // Sized past MAX_STRING_CHARS so the snprintf below never truncates. The chunk size is
+        // picked to fit, and the check after it drops a command that somehow doesn't.
         char command[DC_MAX_STRING_CHARS + 64];
         unsigned take = (bcsIdx[0] == '2') ? (dataLength > dataOffset ? dataLength - dataOffset : 0) : maxDataLength;
 
@@ -397,10 +398,9 @@ static int dc_parse_gamestate(dc_parser_t *p, dc_msg_t *msg) {
 }
 
 static int dc_parse_command_string(dc_parser_t *p, dc_msg_t *msg) {
-    static char tokens[DC_TOKEN_MAX][DC_TOKEN_CHARS];
-    // Same capacity as p->bigConfigString: the bcs2 branch copies the whole
-    // reassembled big config string back in here, and gcc's format-truncation
-    // check (debug builds, -O0) measures against the source buffer's size.
+    char(*tokens)[DC_TOKEN_CHARS] = p->tokens;
+    // Same size as p->bigConfigString, since the bcs2 branch copies that back in here and gcc's
+    // format-truncation check (debug builds, -O0) measures against the source buffer.
     char commandString[3 * DC_BIG_INFO_STRING];
     int csIndex        = -1;
     int isConfigString = 0;
@@ -409,9 +409,8 @@ static int dc_parse_command_string(dc_parser_t *p, dc_msg_t *msg) {
     const int commandSequence = dc_msg_read_long(msg);
     const char *raw           = dc_msg_read_string(msg);
 
-    // Already seen (the server resends unacknowledged commands): the engine
-    // ignores it outright, and so must the cut, or the renumbered output would
-    // contain a duplicate sequence number.
+    // Already seen, since the server resends unacknowledged commands. The engine ignores these and
+    // so must we, or the renumbered output gets a duplicate sequence number.
     if (p->inServerCommandSequence >= commandSequence) {
         return 1;
     }
@@ -442,9 +441,9 @@ static int dc_parse_command_string(dc_parser_t *p, dc_msg_t *msg) {
         } else if (tokenCount == 3 && strcmp(name, "bcs2") == 0) {
             const size_t have = strlen(p->bigConfigString);
             snprintf(p->bigConfigString + have, sizeof(p->bigConfigString) - have, "%s\"", tokens[2]);
-            // Re-tokenise the reassembled "cs <idx> "<value>"" on the second
-            // pass, exactly as UDT's `goto tokenize` does, so the config string
-            // table sees the whole value and the output re-splits it itself.
+            // Tokenise the reassembled "cs <idx> "<value>"" again on the second pass, like UDT's
+            // `goto tokenize`. The config string table gets the whole value, and the output splits
+            // it up again itself.
             snprintf(commandString, sizeof(commandString), "%s", p->bigConfigString);
             continue;
         }
@@ -467,8 +466,8 @@ static int dc_parse_command_string(dc_parser_t *p, dc_msg_t *msg) {
             dc_msg_write_string(&p->outMsg, commandString);
             p->outServerCommandSequence++;
         } else {
-            // Too long and not a config string: nothing legal to emit, so hold
-            // the slot with a no-op rather than desynchronising the stream.
+            // Too long and not a config string, so there's nothing legal to emit. A no-op keeps the
+            // stream in step.
             dc_msg_write_byte(&p->outMsg, DC_SVC_NOP);
         }
     }
@@ -516,9 +515,8 @@ static int dc_parse_packet_entities(dc_parser_t *p, dc_msg_t *msg, const dc_snap
     }
 
     for (;;) {
-        // A truncated/garbled message makes the reader return the same value
-        // forever; MAX_GENTITIES distinct entity numbers is already more than
-        // any real snapshot can name, so anything past it is corruption.
+        // A truncated or garbled message makes the reader return the same value forever. No real
+        // snapshot names more than MAX_GENTITIES entities, so past that it's corrupt.
         if (++guard > DC_MAX_GENTITIES + 1) {
             dc_set_err(p, "packet entities did not terminate (message %d)", p->inServerMessageSequence);
             return 0;
@@ -652,13 +650,14 @@ static int dc_parse_snapshot(dc_parser_t *p, dc_msg_t *msg) {
     } else {
         const dc_snapshot_t *candidate = dc_client_snapshot(p, newSnap.deltaNum);
         oldSnap                        = candidate;
-        if (candidate->valid && candidate->messageNum == newSnap.deltaNum &&
+        // A real server never deltas from 29 or more frames back. From 32 the slot is the one
+        // this frame goes into, and the cut would encode the frame against itself.
+        if (deltaNum < DC_PACKET_BACKUP && candidate->valid && candidate->messageNum == newSnap.deltaNum &&
             p->inParseEntitiesNum - candidate->parseEntitiesNum <= DC_MAX_PARSE_ENTITIES - 128) {
             newSnap.valid = 1;
         }
-        // else: left invalid, exactly like the engine. The message is still
-        // fully read below so the bitstream stays in sync; it just does not
-        // become a usable frame.
+        // Otherwise it stays invalid, like in the engine. We still read the whole message below
+        // to keep the bitstream in sync.
     }
 
     {
@@ -677,19 +676,24 @@ static int dc_parse_snapshot(dc_parser_t *p, dc_msg_t *msg) {
         return 0;
     }
 
-    // oldSnap is passed through even when it failed the validity test above:
-    // the engine does the same, and the delta bitstream is self-describing, so
-    // this only decides which entities get carried over - not how many bits are
-    // consumed. Substituting NULL here would silently change the contents of
-    // frames the engine would have built differently.
+    // oldSnap goes through even when it failed the validity test, as in the engine. The bitstream
+    // is self-describing, so it only decides which entities carry over and doesn't change how
+    // many bits we read. Passing NULL would build different frames from the engine's.
     if (!dc_parse_packet_entities(p, msg, oldSnap, &newSnap)) {
         return 0;
     }
 
-    // Did we write enough snapshots already? A delta reference the output does
-    // not contain has to be turned into a full snapshot, or the client drops
-    // the frame ("Delta frame too old") and every entity in it.
+    // Did we write enough snapshots already? If the delta base isn't in the output, send this one
+    // in full, or the client drops the frame ("Delta frame too old").
     if (p->outSnapshotsWritten < deltaNum) {
+        deltaNum = 0;
+        oldSnap  = NULL;
+    }
+
+    // A big frame delta'd from far back can wrap the entity ring onto the old frame's entities.
+    // The parse above read each one before it was overwritten, but encoding against them now
+    // would use the new frame's data, so this one goes out in full.
+    if (oldSnap && p->inParseEntitiesNum - oldSnap->parseEntitiesNum >= DC_MAX_PARSE_ENTITIES) {
         deltaNum = 0;
         oldSnap  = NULL;
     }
@@ -717,10 +721,10 @@ static int dc_parse_snapshot(dc_parser_t *p, dc_msg_t *msg) {
         dc_msg_write_byte(&p->outMsg, stored->snapFlags);
         dc_msg_write_byte(&p->outMsg, stored->areamaskLen);
         dc_msg_write_data(&p->outMsg, stored->areamask, stored->areamaskLen);
-        // A full snapshot (no old one) writes clientNum even when it is 0: a reader that seeds a
-        // blank playerState with the gamestate's clientNum (the site player's parser) would otherwise
-        // take a multi-POV recording's follow of player 0 for the recorder slot. The engine reads the
-        // same value either way; for a per-client POV the value equals the gamestate's anyway.
+        // A full snapshot writes clientNum even when it's 0. A reader that seeds a blank playerState
+        // with the gamestate's clientNum (the site player's parser) would otherwise take a multi-POV
+        // recording following player 0 for the recorder's slot. The engine reads the same value
+        // either way.
         static const dc_playerState_t keyframe_base = {.clientNum = -1};
         dc_msg_write_delta_playerstate(&p->outMsg, oldSnap ? &oldSnap->ps : &keyframe_base, &stored->ps);
         dc_emit_packet_entities(p, deltaNum ? oldSnap : NULL, stored);
@@ -775,15 +779,10 @@ int dc_parser_parse_message(dc_parser_t *p, const dc_byte *data, int len, int se
             break;
         case DC_SVC_GAMESTATE:
             if (p->outWriteMessage) {
-                // A second gamestate ends the segment the cut is producing: the
-                // clock and the entity/config state both restart, so nothing
-                // after it belongs to the same file. UDT stopped writing here
-                // WITHOUT a trailer (ResetForGamestateMessage clears
-                // _outWriteMessage before the end-of-message check can see it),
-                // which leaves a demo the engine plays but never sees end.
-                // Finish it properly instead; the production path refuses to
-                // cut a multi-gamestate file at all, so this can only ever be a
-                // hand-recovered one.
+                // A second gamestate restarts the clock and all state, so it ends the cut. UDT
+                // stops writing here without a trailer, and the engine never sees that demo end,
+                // so we close the file properly. Our own captures only ever hold one gamestate,
+                // so only a hand-recovered file gets here.
                 dc_write_trailer_and_close(p);
                 p->outWriteMessage      = 0;
                 p->outWriteFirstMessage = 0;
@@ -814,21 +813,15 @@ int dc_parser_parse_message(dc_parser_t *p, const dc_byte *data, int len, int se
         dc_msg_write_byte(&p->outMsg, DC_SVC_EOF);
     }
 
-    // ---- the window test, at the end of the message and against this
-    // ---- message's own server time. See the file header, point 1.
+    // The window test, at the end of the message and against its own server time. See point 1
+    // at the top of the file.
     if (p->cutActive) {
         const int gameTime = p->inServerTime;
 
-        // The sequence bound is checked ONLY here, on the opening edge, and
-        // deliberately not on the closing one: a capture can hold a stale,
-        // already-consumed epoch whose server times overlap the window that is
-        // wanted (a map_restart resets the server clock without sending a fresh
-        // gamestate, so both epochs sit in one gamestate-0 file). Time alone
-        // cannot tell those two epochs apart, and the earlier one comes first,
-        // so a time-only test opens the cut in the WRONG epoch and the output
-        // carries a backward clock jump. The block sequence number is
-        // monotonic over the whole file and is exactly what the caller sampled
-        // at the instant it cares about, so it is the one bound that can.
+        // start_seq only applies to the opening edge. A capture that starts at a map change can
+        // open with a stretch on the previous map's clock whose times overlap the window, and
+        // time alone would open the cut there. Block sequence numbers only go up through the
+        // file, so they can tell the two apart.
         if (p->inGameStateIndex == 0 && !p->outWriteMessage && gameTime >= p->cutStartMs &&
             gameTime <= p->cutEndMs && (p->cutStartSeq < 0 || seq >= p->cutStartSeq)) {
             p->outWriteMessage      = 1;
@@ -849,6 +842,7 @@ int dc_parser_parse_message(dc_parser_t *p, const dc_byte *data, int len, int se
             dc_set_err(p, "cannot create %s", p->outPath);
             return -1;
         }
+        p->outCreated = 1;
         dc_write_gamestate(p);
         if (!dc_flush_message(p)) {
             return -1;
