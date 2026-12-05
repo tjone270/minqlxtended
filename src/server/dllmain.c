@@ -37,6 +37,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "engine/patterns.h"
 #include "engine/quake_common.h"
 #include "features/demos.h"
+#include "features/rcon_send.h"
 #include "features/reliable.h"
 #include "features/scoreboard.h"
 #include "features/steam_query_limit.h"
@@ -303,6 +304,9 @@ static void SearchFunctions(void) {
         DebugPrint("WARNING: Unable to resolve sv. minqlxtended.server will raise.\n");
     }
 
+    // Allowed to miss, like the two above. We only lose sv_rconSendTimeout.
+    RconSend_Resolve(&module);
+
     if (failed) {
         DebugPrint("Exiting.\n");
         exit(1);
@@ -551,8 +555,9 @@ void InitializeVm(void) {
 void InitializeCvars(void) {
     sv_maxclients = Cvar_FindVar("sv_maxclients");
 
-    Demo_Init();   // Register the sv_demo* cvars now.
-    Stream_Init(); // ...and the sv_demoStream* ones.
+    Demo_Init();            // Register the sv_demo* cvars now.
+    Stream_Init();          // ...and the sv_demoStream* ones.
+    RconSend_Init();        // ...and sv_rconSendTimeout.
     SteamQueryLimit_Init(); // ...and qlx_steamQuery*.
 #ifndef NOPY
     Reliable_Init();   // Same for qlx_reliable*.

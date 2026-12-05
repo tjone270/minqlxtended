@@ -602,6 +602,35 @@ void DemoFinishedDispatcher(int client_id, const char* path, long bytes, int dis
     DispatcherRelease(gstate);
 }
 
+// Called from the frame hook, on the game thread. path is empty when the flush failed.
+void DemoFlushedDispatcher(int client_id, const char* path, long bytes, int failed) {
+    if (!demo_flushed_handler) {
+        return; // No registered handler.
+    }
+
+    PROF_BEGIN(t_gil);
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PROF_END(PROF_GIL_WAIT, t_gil);
+    PROF_BEGIN(t_work);
+
+    PyObject* argv[] = {
+        PyLong_FromLong(client_id),
+        path[0] ? FromEngine(path) : Py_NewRef(Py_None),
+        PyLong_FromLong(bytes),
+        Py_NewRef(failed ? Py_True : Py_False),
+    };
+    PyObject* result = CallHandler(&demo_flushed_handler, argv, 4);
+
+    if (result == NULL) {
+        DebugError("CallHandler() returned NULL.\n",
+                   __FILE__, __LINE__, __func__);
+    }
+    Py_XDECREF(result);
+
+    PROF_END(PROF_DEMO_FLUSHED, t_work);
+    DispatcherRelease(gstate);
+}
+
 // Called from the frame hook, on the game thread.
 void StreamStateDispatcher(int connected, const char* endpoint, const char* error) {
     if (!demo_stream_handler) {

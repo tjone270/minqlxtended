@@ -33,6 +33,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <unistd.h>
 
 #include "common.h"
+#include "demo_name.h"
 #include "demos.h"
 #include "profile.h"
 #include "stream.h"
@@ -40,6 +41,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 extern serverStatic_t *svs; // defined in dllmain.c
 
+#define SVC_SERVERCOMMAND 5
 #define SVC_EOF 8
 #define MAX_DEMO_CLIENTS 64                // QL MAX_CLIENTS
 #define DEMO_RING_SIZE (16u * 1024 * 1024) // power of two
@@ -50,6 +52,7 @@ typedef enum {
     DEMO_REC_CLOSE,     // no payload
     DEMO_REC_CLOSE_ALL, // no payload, slot ignored
     DEMO_REC_SHUTDOWN,  // no payload; writer finalises every open demo and exits
+    DEMO_REC_FLUSH,     // no payload; seq carries the expected gen
 } demo_rec_type_t;
 
 typedef struct {
@@ -75,11 +78,19 @@ static demo_thread_state_t demo_thread_state = DEMO_THREAD_STOPPED;
 static demo_thread_state_t demo_state_cached = DEMO_THREAD_STOPPED;
 static uint8_t demo_active[MAX_DEMO_CLIENTS]; // slot has an open segment.
 static unsigned char capture_scratch[MAX_NETCHAN_MSGLEN + 64];
+static unsigned char catchup_scratch[MAX_NETCHAN_MSGLEN + 64];
 
 // Per-slot override of sv_demoRecord set from Python: 0 follows the cvar, 1 always
 // records, -1 never does. Game thread only, same as demo_active.
 static int8_t demo_request[MAX_DEMO_CLIENTS];
 static int demo_forced_on; // number of slots currently set to 1.
+
+// For sv_demoSkipMapLoad. Game thread only. The stream uses these too, so stopping the disk
+// writer leaves them alone.
+static uint8_t demo_bias_window[MAX_DEMO_CLIENTS]; // segment opened while the clock was biased
+static int32_t demo_bias_cmdseq[MAX_DEMO_CLIENTS]; // reliableSequence the gamestate declared
+// Demo_Frame forces a full snapshot while the client's delta base is below this. 0 is off.
+static int32_t demo_delta_floor[MAX_DEMO_CLIENTS];
 
 static char demo_path[MAX_DEMO_CLIENTS][512];
 static uint32_t demo_gen[MAX_DEMO_CLIENTS]; // bumped per OPEN, to match completions up.
@@ -122,29 +133,10 @@ static cvar_t *sv_demoRecord;       // 0 = off, 1 = record every connected clien
 static cvar_t *sv_demoDir;          // output subdirectory, under fs_homepath
 static cvar_t *sv_demoNameFormat;   // filename template: %date %slot %name
 static cvar_t *sv_demoCleanupParts; // remove leftover .part files at startup
+static cvar_t *sv_demoSkipMapLoad;  // leave out the blocks a client is sent while it loads a map
 static cvar_t *fs_homepath;
 
 static const int32_t demo_eof[2] = {-1, -1};
-
-static void demo_sanitise(char *dst, size_t n, const char *src) {
-    size_t j = 0;
-    for (size_t i = 0; src && src[i] && j + 1 < n; i++) {
-        char c = src[i];
-        if (c == '^' && src[i + 1]) { // colour code: skip '^' and the following char.
-            i++;
-            continue;
-        }
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-            dst[j++] = c;
-        } else if (c == ' ') {
-            dst[j++] = '_';
-        }
-    }
-    if (j == 0) {
-        dst[j++] = 'x';
-    }
-    dst[j] = '\0';
-}
 
 static void demo_mkdir_p(const char *path) {
     char tmp[512];
@@ -170,7 +162,7 @@ static void demo_build_name(char *out, size_t n, int slot, client_t *client) {
     }
 
     char name[64];
-    demo_sanitise(name, sizeof(name), client->name);
+    Demo_SanitiseName(name, sizeof(name), client->name);
 
     const char *fmt = (sv_demoNameFormat && sv_demoNameFormat->string[0]) ? sv_demoNameFormat->string
                                                                           : "%date_slot%slot_%name";
@@ -264,7 +256,7 @@ static void demo_part_name(char *out, size_t n, const char *path) {
 // Queues a finished segment for the game thread to report. Must not block: on overflow we
 // count the loss instead of stalling the writer.
 static void writer_publish_done(int slot, uint32_t gen, const char *path, long bytes, int discarded,
-                                int failed) {
+                                int failed, int flushed) {
     pthread_mutex_lock(&demo_lock);
     if (demo_done_head - demo_done_tail >= DEMO_DONE_MAX) {
         demo_done_dropped++;
@@ -274,6 +266,7 @@ static void writer_publish_done(int slot, uint32_t gen, const char *path, long b
         f->gen             = gen;
         f->discarded       = discarded;
         f->failed          = failed;
+        f->flushed         = flushed;
         f->bytes           = bytes;
         snprintf(f->path, sizeof(f->path), "%s", path);
         demo_done_head++;
@@ -302,23 +295,23 @@ static void writer_finalise(demo_client_t *d) {
         // Leave it as .part and report the failure, matching writer_handle_block. The byte
         // count is what we handed to stdio, so it overstates what reached the disk.
         DebugPrint("demo: write failed finalising %s\n", part);
-        writer_publish_done(slot, d->gen, part, d->bytes, 0, 1);
+        writer_publish_done(slot, d->gen, part, d->bytes, 0, 1, 0);
         return;
     }
     if (d->blocks <= 1) { // only the gamestate.
         unlink(part);
         DebugPrint("demo: discarded empty segment %s\n", d->path);
-        writer_publish_done(slot, d->gen, d->path, d->bytes, 1, 0);
+        writer_publish_done(slot, d->gen, d->path, d->bytes, 1, 0, 0);
         return;
     }
     // Published only once the file is in its final place, so a handler never sees a
     // half-written .part. A failed rename leaves it under the .part name, so report that.
     if (rename(part, d->path)) {
         DebugPrint("demo: could not rename %s into place\n", part);
-        writer_publish_done(slot, d->gen, part, d->bytes, 0, 1);
+        writer_publish_done(slot, d->gen, part, d->bytes, 0, 1, 0);
         return;
     }
-    writer_publish_done(slot, d->gen, d->path, d->bytes, 0, 0);
+    writer_publish_done(slot, d->gen, d->path, d->bytes, 0, 0, 0);
 }
 
 static void writer_handle_open(int slot, uint32_t gen, const char *path) {
@@ -330,7 +323,7 @@ static void writer_handle_open(int slot, uint32_t gen, const char *path) {
     size_t plen = strlen(path);
     if (plen >= sizeof(d->path)) {
         DebugPrint("demo: path too long, not recording slot %d\n", slot);
-        writer_publish_done(slot, gen, path, 0, 0, 1);
+        writer_publish_done(slot, gen, path, 0, 0, 1, 0);
         return;
     }
     memcpy(d->path, path, plen + 1);
@@ -348,7 +341,7 @@ static void writer_handle_open(int slot, uint32_t gen, const char *path) {
     d->fh = fopen(part, "wb");
     if (!d->fh) {
         DebugPrint("demo: could not open %s\n", part);
-        writer_publish_done(slot, gen, part, 0, 0, 1);
+        writer_publish_done(slot, gen, part, 0, 0, 1, 0);
         return;
     }
     setvbuf(d->fh, NULL, _IOFBF, 64 * 1024);
@@ -371,11 +364,34 @@ static void writer_handle_block(int slot, int32_t seq, const unsigned char *data
         // keeps queueing blocks the writer will drop until the next gamestate.
         char part[sizeof(d->path) + 8];
         demo_part_name(part, sizeof(part), d->path);
-        writer_publish_done(slot, d->gen, part, d->bytes, 0, 1);
+        writer_publish_done(slot, d->gen, part, d->bytes, 0, 1, 0);
         return;
     }
     d->blocks++;
     d->bytes += (long)sizeof(hdr) + (long)len;
+}
+
+// Flushes a segment that is still recording and reports how much of its .part is whole. Nothing
+// below that length changes again, so a plugin can cut from it while we keep writing. On a
+// one-map server that's the only way to get a demo of each match: the map_restart between two
+// matches sends no gamestate, and a demo has to start with one.
+static void writer_handle_flush(int slot, uint32_t gen) {
+    demo_client_t *d = &demos[slot];
+
+    // Closed or reopened since the request was queued. No path, so no one cuts the wrong file.
+    if (!d->fh || d->gen != gen) {
+        writer_publish_done(slot, gen, "", 0, 0, 1, 1);
+        return;
+    }
+    if (fflush(d->fh) || ferror(d->fh)) {
+        DebugPrint("demo: could not flush slot %d\n", slot);
+        writer_publish_done(slot, gen, "", 0, 0, 1, 1);
+        return;
+    }
+
+    char part[sizeof(d->path) + 8];
+    demo_part_name(part, sizeof(part), d->path);
+    writer_publish_done(slot, gen, part, d->bytes, 0, 0, 1);
 }
 
 static void *demo_writer_main(void *unused) {
@@ -434,6 +450,9 @@ static void *demo_writer_main(void *unused) {
                 break;
             case DEMO_REC_BLOCK:
                 writer_handle_block(hdr.slot, hdr.seq, writer_scratch, len);
+                break;
+            case DEMO_REC_FLUSH:
+                writer_handle_flush(hdr.slot, (uint32_t)hdr.seq);
                 break;
             case DEMO_REC_CLOSE:
                 writer_finalise(&demos[hdr.slot]);
@@ -613,6 +632,7 @@ void Demo_Init(void) {
     sv_demoDir          = Cvar_Get("sv_demoDir", "demos", CVAR_ARCHIVE);
     sv_demoNameFormat   = Cvar_Get("sv_demoNameFormat", "%date_slot%slot_%name", CVAR_ARCHIVE);
     sv_demoCleanupParts = Cvar_Get("sv_demoCleanupParts", "1", CVAR_ARCHIVE);
+    sv_demoSkipMapLoad  = Cvar_Get("sv_demoSkipMapLoad", "1", CVAR_ARCHIVE);
     fs_homepath         = Cvar_FindVar("fs_homepath");
 
     // Once per process: by the second G_InitGame the .part files on disk are our own. So
@@ -677,6 +697,79 @@ static int demo_want(int slot, int is_gamestate, client_t *client) {
     return 1;
 }
 
+static void msg_put_byte(msg_t *m, int value) {
+    MSG_WriteBits(m, value & 0xFF, 8);
+}
+
+static void msg_put_long(msg_t *m, int value) {
+    MSG_WriteBits(m, value, 32);
+}
+
+// QL sends server commands as they are, '%' included, so no character filtering here.
+static void msg_put_string(msg_t *m, const char *s) {
+    size_t n = s ? strnlen(s, MAX_STRING_CHARS) : 0;
+    if (!s || n >= MAX_STRING_CHARS) {
+        msg_put_byte(m, 0);
+        return;
+    }
+    for (size_t i = 0; i <= n; i++) {
+        msg_put_byte(m, (unsigned char)s[i]);
+    }
+}
+
+// Raw bytes. The longest code in QL's Huffman table is 11 bits, so this always fits the scratch.
+#define DEMO_CATCHUP_BUDGET 8192
+
+// The skipped blocks can carry server commands the client has acknowledged since, so the block we
+// resume on would leave them out. Replays everything after the gamestate's sequence that the
+// ring still holds; the newest are kept if the budget runs out. Duplicates are ignored on playback.
+static uint32_t demo_build_catchup(int slot, const client_t *client) {
+    int hi = client->reliableSequence;
+    int lo = demo_bias_cmdseq[slot] + 1;
+    if (lo < hi - (MAX_RELIABLE_COMMANDS - 1)) {
+        lo = hi - (MAX_RELIABLE_COMMANDS - 1); // older than the ring is deep; the text is gone
+    }
+    if (lo > hi) {
+        return 0;
+    }
+
+    size_t raw = 4;
+    int first  = hi + 1;
+    for (int seq = hi; seq >= lo; seq--) {
+        size_t need = 5 + strnlen(client->reliableCommands[seq & (MAX_RELIABLE_COMMANDS - 1)], MAX_STRING_CHARS) + 1;
+        if (raw + need > DEMO_CATCHUP_BUDGET) {
+            break;
+        }
+        raw += need;
+        first = seq;
+    }
+    if (first > hi) {
+        return 0;
+    }
+
+    msg_t m;
+    memset(&m, 0, sizeof(m));
+    m.data    = catchup_scratch;
+    m.maxsize = (int)sizeof(catchup_scratch);
+
+    msg_put_long(&m, client->lastClientCommand);
+    for (int seq = first; seq <= hi; seq++) {
+        msg_put_byte(&m, SVC_SERVERCOMMAND);
+        msg_put_long(&m, seq);
+        msg_put_string(&m, client->reliableCommands[seq & (MAX_RELIABLE_COMMANDS - 1)]);
+    }
+    msg_put_byte(&m, SVC_EOF);
+
+    if (m.overflowed || m.cursize <= 0) {
+        DebugPrint("demo: catch-up block for slot %d overflowed; dropping it\n", slot);
+        return 0;
+    }
+    if (first > lo) {
+        DebugPrint("demo: slot %d catch-up kept commands %d..%d of %d..%d\n", slot, first, hi, lo, hi);
+    }
+    return (uint32_t)m.cursize;
+}
+
 static void Demo_CaptureBody(msg_t *msg, client_t *client) {
     if (!MSG_WriteBits || !svs || !svs->clients) {
         return;
@@ -699,10 +792,40 @@ static void Demo_CaptureBody(msg_t *msg, client_t *client) {
     int seq          = client->netchan.outgoingSequence;
     int is_gamestate = (seq == client->gamestateMessageNum);
 
+    // These reads are exact: Demo_Capture runs inside SV_SendClientSnapshot's own call to
+    // SV_SendMessageToClient, after the snapshot was written from the same fields.
+    int resumed = 0;
+    if (!is_gamestate && demo_bias_window[slot]) {
+        if (client->oldServerTime != 0) {
+            return; // still stamped on the outgoing map's clock
+        }
+        if (client->state == CS_ACTIVE && client->deltaMessage > 0) {
+            return; // a delta from a block we skipped; Demo_Frame makes the next one full
+        }
+        demo_bias_window[slot] = 0;
+        resumed                = 1;
+    }
+
     int to_disk   = disk_maybe && demo_want((int)slot, is_gamestate, client);
     int to_stream = stream_maybe && Stream_Want((int)slot, is_gamestate, client);
+
+    if (is_gamestate) {
+        demo_bias_window[slot] = (to_disk || to_stream) && sv_demoSkipMapLoad &&
+                                 sv_demoSkipMapLoad->integer && client->oldServerTime != 0;
+        demo_bias_cmdseq[slot] = client->reliableSequence;
+        demo_delta_floor[slot] = demo_bias_window[slot] ? INT32_MAX : 0;
+    } else if (resumed) {
+        // No earlier snapshot made it into the file, so later ones may only delta from here on.
+        demo_delta_floor[slot] = (to_disk || to_stream) ? seq : 0;
+    }
     if (!to_disk && !to_stream) {
         return;
+    }
+
+    // With nothing skipped there is nothing to replay.
+    uint32_t catchup = 0;
+    if (resumed && seq - 1 > client->gamestateMessageNum) {
+        catchup = demo_build_catchup((int)slot, client);
     }
 
     // Use a scratch buffer, never mutate the live outgoing message.
@@ -712,9 +835,22 @@ static void Demo_CaptureBody(msg_t *msg, client_t *client) {
     memcpy(capture_scratch, msg->data, (size_t)msg->cursize);
     MSG_WriteBits(&tmp, SVC_EOF, 8); // bit-accurate append.
 
+    // Ahead of the resumed block, under the sequence of the last block we skipped, so the
+    // sequence numbers in the file still go up.
+    int catchup_lost = 0;
+    if (catchup) {
+        if (to_disk) {
+            demo_rec_hdr_t hdr = {DEMO_REC_BLOCK, (int32_t)slot, (int32_t)(seq - 1), catchup};
+            catchup_lost       = demo_ring_put(&hdr, catchup_scratch) != 0;
+        }
+        if (to_stream) {
+            Stream_CatchupBlock((int)slot, seq - 1, catchup_scratch, catchup);
+        }
+    }
+
     if (to_disk) {
         demo_rec_hdr_t hdr = {DEMO_REC_BLOCK, (int32_t)slot, (int32_t)seq, (uint32_t)tmp.cursize};
-        if (demo_ring_put(&hdr, capture_scratch) != 0) {
+        if (catchup_lost || demo_ring_put(&hdr, capture_scratch) != 0) {
             DebugPrint("demo: ring full, dropping slot %ld segment\n", slot);
             demo_active[slot] = 0;
             hdr.type          = DEMO_REC_CLOSE;
@@ -740,7 +876,9 @@ void Demo_ClientDisconnect(int slot) {
     if (slot < 0 || slot >= MAX_DEMO_CLIENTS) {
         return;
     }
-    demo_active[slot] = 0;
+    demo_active[slot]      = 0;
+    demo_bias_window[slot] = 0;
+    demo_delta_floor[slot] = 0;
     // Drop the override too: the next player in this slot shouldn't inherit it.
     Demo_Request(slot, 0);
     if (demo_state_cached == DEMO_THREAD_RUNNING) {
@@ -751,9 +889,43 @@ void Demo_ClientDisconnect(int slot) {
 
 void Demo_CloseAll(void) {
     memset(demo_active, 0, sizeof(demo_active));
+    memset(demo_bias_window, 0, sizeof(demo_bias_window));
+    memset(demo_delta_floor, 0, sizeof(demo_delta_floor));
     if (demo_state_cached == DEMO_THREAD_RUNNING) {
         demo_rec_hdr_t hdr = {DEMO_REC_CLOSE_ALL, 0, 0, 0};
         demo_ring_put(&hdr, NULL);
+    }
+}
+
+// A client whose acks still trail the block we resumed on can be sent a delta from a block that
+// isn't in the file, and every snapshot after it fails to decode until the next full one. This
+// runs after the client's packets and before its snapshot, so -1 here makes that snapshot full.
+// Re-checked every frame, since a rate-delayed client's next packet sets deltaMessage again.
+void Demo_Frame(void) {
+    if (!svs || !svs->clients || !sv_maxclients) {
+        return;
+    }
+    int limit = sv_maxclients->integer;
+    if (limit > MAX_DEMO_CLIENTS) {
+        limit = MAX_DEMO_CLIENTS;
+    }
+
+    for (int slot = 0; slot < limit; slot++) {
+        int32_t min_seq = demo_delta_floor[slot];
+        if (!min_seq) {
+            continue;
+        }
+        if (!demo_active[slot] && !Stream_IsStreaming(slot)) {
+            demo_bias_window[slot] = 0; // no one is recording it any more
+            demo_delta_floor[slot] = 0;
+            continue;
+        }
+        client_t *cl = &svs->clients[slot];
+        if (cl->deltaMessage >= min_seq) {
+            demo_delta_floor[slot] = 0; // acks only go up from here
+        } else if (cl->deltaMessage > 0) {
+            cl->deltaMessage = -1;
+        }
     }
 }
 
@@ -820,6 +992,8 @@ void Demo_DrainFinalise(void) {
     }
 
     memset(demo_active, 0, sizeof(demo_active));
+    memset(demo_bias_window, 0, sizeof(demo_bias_window));
+    memset(demo_delta_floor, 0, sizeof(demo_delta_floor));
     demo_rec_hdr_t hdr = {DEMO_REC_CLOSE_ALL, 0, 0, 0};
     if (demo_ring_put(&hdr, NULL) != 0) {
         DebugPrint("demo: ring full at shutdown; open segment(s) left as .part\n");
@@ -878,6 +1052,19 @@ const char *Demo_GetPath(int slot) {
         return NULL;
     }
     return demo_path[slot];
+}
+
+// See writer_handle_flush. We send the generation so the writer can fail the request if
+// the slot has moved on to another segment by then.
+qboolean Demo_Flush(int slot) {
+    if (slot < 0 || slot >= MAX_DEMO_CLIENTS) {
+        return qfalse;
+    }
+    if (demo_state_cached != DEMO_THREAD_RUNNING || !demo_active[slot]) {
+        return qfalse;
+    }
+    demo_rec_hdr_t hdr = {DEMO_REC_FLUSH, (int32_t)slot, (int32_t)demo_gen[slot], 0};
+    return demo_ring_put(&hdr, NULL) == 0 ? qtrue : qfalse;
 }
 
 // The writer lost the segment, so stop feeding it. Ignored unless the slot is still on

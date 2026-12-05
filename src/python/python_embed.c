@@ -25,8 +25,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <strings.h>
 #include <structmember.h>
 #include <structseq.h>
+#include <sys/stat.h>
 
 #include "common.h"
+#include "democut/democut.h"
 #include "engine/quake_common.h"
 #include "features/console_command.h"
 #include "features/demos.h"
@@ -53,6 +55,7 @@ PyObject* kamikaze_use_handler     = NULL;
 PyObject* kamikaze_explode_handler = NULL;
 
 PyObject* demo_finished_handler = NULL;
+PyObject* demo_flushed_handler  = NULL;
 PyObject* demo_stream_handler   = NULL;
 
 PyObject* player_death_handler = NULL;
@@ -117,6 +120,7 @@ static handler_t handlers[] = {
     {"kamikaze_explode", &kamikaze_explode_handler},
 
     {"demo_finished", &demo_finished_handler},
+    {"demo_flushed", &demo_flushed_handler},
     {"demo_stream", &demo_stream_handler},
 
     {"player_death", &player_death_handler},
@@ -306,6 +310,33 @@ static PyStructSequence_Desc demo_status_desc = {
     "The demo recording state of a player.",
     demo_status_fields,
     (sizeof(demo_status_fields) / sizeof(PyStructSequence_Field)) - 1};
+
+// demo_scan and demo_index, from democut's demo_scan_t.
+static PyTypeObject demo_scan_type = {0};
+
+static PyStructSequence_Field demo_scan_fields[] = {
+    {"first_ms", "Server time of the first snapshot, or -1 if the file has none."},
+    {"last_ms", "Server time of the last snapshot, or -1."},
+    {"arm_ms", "Server time of the first snapshot at or after arm_seq, or -1."},
+    {"live_ms", "Server time of the first snapshot after the match went live, from arm_seq on, or -1."},
+    {"live_seq", "Block sequence number of the live_ms snapshot, or -1."},
+    {"gamestate_live", "Whether a match was already in progress when the demo began."},
+    {"arm_epoch_seq", "Block sequence number of the first snapshot on arm_ms's clock, or -1."},
+    {"arm_epoch_first_ms", "Server time of that snapshot, the earliest a cut from arm_epoch_seq can start."},
+    {"gamestate_count", "Gamestates in the file. demo_cut only cuts from the first."},
+    {"clock_resets", "Times the server clock jumped backwards in the file."},
+    {"clock_resets_since_arm", "The same from arm_ms on, or -1 without an arm_seq. Cut only when it is 0."},
+    {"clock_resets_since_live", "The same from live_ms on, or -1 without an arm_seq."},
+    {"snapshot_count", "Snapshots after the first gamestate."},
+    {"message_count", "Messages in the file, gamestates included."},
+    {"client_num", "Client number of the player the demo follows, or -1."},
+    {NULL}};
+
+static PyStructSequence_Desc demo_scan_desc = {
+    "DemoScan",
+    "What demo_scan found in a .dm_91. Times are the server's, in milliseconds.",
+    demo_scan_fields,
+    (sizeof(demo_scan_fields) / sizeof(PyStructSequence_Field)) - 1};
 
 // Reliable-channel backpressure, from reliable.c.
 static PyTypeObject reliable_status_type = {0};
@@ -674,6 +705,13 @@ static PyObject* PyMinqlxtended_PlayerInfo(PyObject* self, PyObject* args) {
     }
 
     if (!qlx_valid_client_id(i)) {
+        return NULL;
+    }
+
+    // makePlayerTuple reads g_entities, which My_G_ShutdownGame NULLs before the game's own
+    // shutdown runs. That shutdown still executes bot client commands, so a client_command
+    // handler building a Player gets here with no game module.
+    if (!qlx_vm_ready()) {
         return NULL;
     }
 
@@ -2438,6 +2476,170 @@ static PyObject* PyMinqlxtended_DemoStatus(PyObject* self, PyObject* args) {
     return status;
 }
 
+// flush_demo, and democut for plugins. democut reads and writes files and touches nothing else,
+// so demo_scan, demo_cut and demo_index run on any thread and let go of the GIL while they work.
+
+static PyObject* PyMinqlxtended_FlushDemo(PyObject* self, PyObject* args) {
+    int client_id;
+    if (!PyArg_ParseTuple(args, "i:flush_demo", &client_id)) {
+        return NULL;
+    }
+
+    if (!qlx_on_game_thread("flush_demo()") || !qlx_valid_client_id(client_id)) {
+        return NULL;
+    }
+
+    return PyBool_FromLong(Demo_Flush(client_id) == qtrue);
+}
+
+static PyObject* MakeDemoScan(const demo_scan_t* s) {
+    PyObject* items[] = {
+        PyLong_FromLong(s->first_ms),
+        PyLong_FromLong(s->last_ms),
+        PyLong_FromLong(s->arm_ms),
+        PyLong_FromLong(s->live_ms),
+        PyLong_FromLong(s->live_seq),
+        PyBool_FromLong(s->gamestate_live),
+        PyLong_FromLong(s->arm_epoch_seq),
+        PyLong_FromLong(s->arm_epoch_firstms),
+        PyLong_FromLong(s->gamestate_count),
+        PyLong_FromLong(s->clock_resets),
+        PyLong_FromLong(s->clock_resets_since_arm),
+        PyLong_FromLong(s->clock_resets_since_live),
+        PyLong_FromLong(s->snapshot_count),
+        PyLong_FromLong(s->message_count),
+        PyLong_FromLong(s->client_num),
+    };
+    const Py_ssize_t n = (Py_ssize_t)(sizeof(items) / sizeof(items[0]));
+    _Static_assert(sizeof(items) / sizeof(items[0]) == sizeof(demo_scan_fields) / sizeof(demo_scan_fields[0]) - 1,
+                   "MakeDemoScan must fill every DemoScan field");
+
+    PyObject* scan = PyStructSequence_New(&demo_scan_type);
+    int ok         = scan != NULL;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        ok = ok && items[i] != NULL;
+    }
+    if (!ok) {
+        for (Py_ssize_t i = 0; i < n; i++) {
+            Py_XDECREF(items[i]);
+        }
+        Py_XDECREF(scan);
+        return NULL;
+    }
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyStructSequence_SetItem(scan, i, items[i]);
+    }
+    return scan;
+}
+
+static PyObject* PyMinqlxtended_DemoScan(PyObject* self, PyObject* args) {
+    PyObject* path;
+    int arm_seq         = -1;
+    long long max_bytes = -1;
+    if (!PyArg_ParseTuple(args, "O&|iL:demo_scan", PyUnicode_FSConverter, &path, &arm_seq, &max_bytes)) {
+        return NULL;
+    }
+
+    demo_scan_t scan;
+    char err[512];
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = demo_scan(PyBytes_AS_STRING(path), max_bytes, arm_seq, &scan, err, (int)sizeof(err));
+    Py_END_ALLOW_THREADS
+    Py_DECREF(path);
+
+    if (rc != 0) {
+        PyErr_SetString(PyExc_OSError, err);
+        return NULL;
+    }
+    return MakeDemoScan(&scan);
+}
+
+static PyObject* PyMinqlxtended_DemoCut(PyObject* self, PyObject* args) {
+    PyObject *path, *out_path;
+    int start_ms, end_ms;
+    int start_seq       = -1;
+    long long max_bytes = -1;
+    if (!PyArg_ParseTuple(args, "O&O&ii|iL:demo_cut", PyUnicode_FSConverter, &path, PyUnicode_FSConverter,
+                          &out_path, &start_ms, &end_ms, &start_seq, &max_bytes)) {
+        return NULL;
+    }
+
+    // democut creates out_path while it is still reading path, so one file for both would
+    // truncate the input.
+    struct stat in_st, out_st;
+    int same = stat(PyBytes_AS_STRING(path), &in_st) == 0 && stat(PyBytes_AS_STRING(out_path), &out_st) == 0 &&
+               in_st.st_dev == out_st.st_dev && in_st.st_ino == out_st.st_ino;
+    if (same || start_ms >= end_ms) {
+        if (same) {
+            PyErr_SetString(PyExc_ValueError, "demo_cut() can't write over the file it is cutting.");
+        } else {
+            PyErr_Format(PyExc_ValueError, "start_ms (%d) must be less than end_ms (%d).", start_ms, end_ms);
+        }
+        Py_DECREF(path);
+        Py_DECREF(out_path);
+        return NULL;
+    }
+
+    char err[512];
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = demo_cut(PyBytes_AS_STRING(path), max_bytes, PyBytes_AS_STRING(out_path), start_ms, end_ms, start_seq,
+                  err, (int)sizeof(err));
+    Py_END_ALLOW_THREADS
+    Py_DECREF(path);
+    Py_DECREF(out_path);
+
+    if (rc != 0) {
+        PyErr_SetString(PyExc_OSError, err);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject* PyMinqlxtended_DemoIndex(PyObject* self, PyObject* args) {
+    PyObject* path;
+    if (!PyArg_ParseTuple(args, "O&:demo_index", PyUnicode_FSConverter, &path)) {
+        return NULL;
+    }
+
+    demo_index_result_t index;
+    memset(&index, 0, sizeof(index));
+    char err[512];
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = demo_index(PyBytes_AS_STRING(path), &index, err, (int)sizeof(err));
+    Py_END_ALLOW_THREADS
+    Py_DECREF(path);
+
+    if (rc != 0) {
+        demo_index_free(&index);
+        PyErr_SetString(PyExc_OSError, err);
+        return NULL;
+    }
+
+    PyObject* scan = MakeDemoScan(&index.scan);
+    PyObject* rows = PyList_New(index.count);
+    for (int i = 0; scan && rows && i < index.count; i++) {
+        const demo_snap_t* s = &index.snaps[i];
+        PyObject* row        = Py_BuildValue("(Liii)", s->off, s->t, s->len, s->delta);
+        if (row == NULL) {
+            Py_CLEAR(rows);
+            break;
+        }
+        PyList_SET_ITEM(rows, i, row);
+    }
+    demo_index_free(&index);
+
+    if (scan == NULL || rows == NULL) {
+        Py_XDECREF(scan);
+        Py_XDECREF(rows);
+        return NULL;
+    }
+    return Py_BuildValue("(NN)", scan, rows);
+}
+
 // reliable_status
 
 static PyObject* PyMinqlxtended_ReliableStatus(PyObject* self, PyObject* args) {
@@ -2676,6 +2878,31 @@ static PyMethodDef minqlxtendedMethods[] = {
      "Stops recording the player and finalises any open demo, even if sv_demoRecord is on."},
     {"demo_status", PyMinqlxtended_DemoStatus, METH_VARARGS,
      "Returns the player's demo recording state."},
+    {"flush_demo", PyMinqlxtended_FlushDemo, METH_VARARGS,
+     "flush_demo(client_id) -- flush the player's open demo, so it can be cut while it records.\n\n"
+     "demo_flushed fires once the writer has done it, with the .part path and the length to give "
+     "demo_cut() as max_bytes. False if the player isn't recording or the writer's queue is "
+     "full. Game thread only."},
+    {"demo_scan", PyMinqlxtended_DemoScan, METH_VARARGS,
+     "demo_scan(path, arm_seq=-1, max_bytes=-1) -- read a .dm_91 and return a DemoScan.\n\n"
+     "arm_seq is a block sequence number, such as player.connection.netchan.outgoing_sequence "
+     "read at the moment you care about, and arm_ms and live_ms are looked for from there on. "
+     "Pass 0 to search the whole file. max_bytes reads only that much of it. Raises OSError if "
+     "the file can't be read. Any thread; the GIL is released while it reads."},
+    {"demo_cut", PyMinqlxtended_DemoCut, METH_VARARGS,
+     "demo_cut(path, out_path, start_ms, end_ms, start_seq=-1, max_bytes=-1) -- write the "
+     "[start_ms, end_ms] window of a .dm_91 to out_path as a demo of its own.\n\n"
+     "Times are the server's, as demo_scan() reports them. start_seq is the lowest block "
+     "sequence number the cut may start on. To cut a capture that is still recording, pass its "
+     ".part path with the size from demo_flushed as max_bytes; if the capture has ended by "
+     "then, the finished file is read instead. Raises OSError if the cut fails, and removes "
+     "anything it wrote. Any thread; the GIL is released while it works."},
+    {"demo_index", PyMinqlxtended_DemoIndex, METH_VARARGS,
+     "demo_index(path) -- (DemoScan, rows) for a .dm_91, with a row of (offset, time, length, "
+     "delta) for every snapshot.\n\n"
+     "offset is where the message's 8-byte header starts and length is the bytes after it. A "
+     "delta of 0 marks a full snapshot, the only kind a player can seek to. Raises OSError if "
+     "the file can't be read. Any thread; the GIL is released while it reads."},
     {"reliable_status", PyMinqlxtended_ReliableStatus, METH_NOARGS,
      "reliable_status() -- a ReliableStatus snapshot of the reliable command channel.\n\n"
      "The backlog field is the deepest live per-client backlog out of the 64-slot ring; "
@@ -3406,6 +3633,7 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     PyStructSequence_InitType(&flight_type, &flight_desc);
     PyStructSequence_InitType(&keys_type, &keys_desc);
     PyStructSequence_InitType(&demo_status_type, &demo_status_desc);
+    PyStructSequence_InitType(&demo_scan_type, &demo_scan_desc);
     PyStructSequence_InitType(&reliable_status_type, &reliable_status_desc);
     PyStructSequence_InitType(&stream_slot_type, &stream_slot_desc);
     PyStructSequence_InitType(&stream_status_type, &stream_status_desc);
@@ -3427,6 +3655,7 @@ static PyObject* PyMinqlxtended_InitModule(void) {
         {&flight_type, &flight_desc},
         {&keys_type, &keys_desc},
         {&demo_status_type, &demo_status_desc},
+        {&demo_scan_type, &demo_scan_desc},
         {&reliable_status_type, &reliable_status_desc},
         {&stream_slot_type, &stream_slot_desc},
         {&stream_status_type, &stream_status_desc},
@@ -3451,6 +3680,7 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     Py_INCREF((PyObject*)&flight_type);
     Py_INCREF((PyObject*)&keys_type);
     Py_INCREF((PyObject*)&demo_status_type);
+    Py_INCREF((PyObject*)&demo_scan_type);
     Py_INCREF((PyObject*)&reliable_status_type);
     Py_INCREF((PyObject*)&stream_slot_type);
     Py_INCREF((PyObject*)&stream_status_type);
@@ -3467,6 +3697,7 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     PyModule_AddObject(module, "Flight", (PyObject*)&flight_type);
     PyModule_AddObject(module, "Keys", (PyObject*)&keys_type);
     PyModule_AddObject(module, "DemoStatus", (PyObject*)&demo_status_type);
+    PyModule_AddObject(module, "DemoScan", (PyObject*)&demo_scan_type);
     PyModule_AddObject(module, "ReliableStatus", (PyObject*)&reliable_status_type);
     PyModule_AddObject(module, "StreamSlot", (PyObject*)&stream_slot_type);
     PyModule_AddObject(module, "StreamStatus", (PyObject*)&stream_status_type);

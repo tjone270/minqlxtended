@@ -817,6 +817,16 @@ class Player:
         """
         return minqlxtended.stop_demo(self.id)
 
+    def flush_demo(self) -> bool:
+        """Has the demo writer flush this player's open demo, so you can cut it while it is
+        still recording. ``demo_flushed`` fires once it's done, with the length to give
+        :func:`minqlxtended.demo_cut` as ``max_bytes``. Game thread only, so marshal with
+        :func:`minqlxtended.next_frame`.
+
+        :returns: bool -- False if no demo is being written, or the writer's queue is full.
+        """
+        return minqlxtended.flush_demo(self.id)
+
     @property
     def stream_status(self) -> minqlxtended.StreamSlot | None:
         """This player's live-streaming state as a ``StreamSlot``, or None if the slot is

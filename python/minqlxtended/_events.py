@@ -994,6 +994,17 @@ class DemoFinishedDispatcher(EventDispatcher):
         return super().dispatch(client_id, path, size, discarded, failed)
 
 
+class DemoFlushedDispatcher(EventDispatcher):
+    """Event that goes off when the demo writer has done a :func:`minqlxtended.flush_demo`. The
+    first ``size`` bytes of ``path`` are a whole demo you can cut while the player is still
+    recorded. ``path`` is None if the flush failed."""
+    name = "demo_flushed"
+
+    @override
+    def dispatch(self, client_id, path, size, failed):
+        return super().dispatch(client_id, path, size, failed)
+
+
 class DemoStreamDispatcher(EventDispatcher):
     """Event for the live demo stream's link to the relay coming up or going down. Fires once
     per transition, and only if streaming is configured."""
@@ -1020,6 +1031,7 @@ EVENT_DISPATCHERS.add_dispatcher(PlayerSpawnDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(KamikazeUseDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(KamikazeExplodeDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(DemoFinishedDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(DemoFlushedDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(DemoStreamDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(StatsDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(VoteCalledDispatcher)

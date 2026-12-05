@@ -37,6 +37,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "engine/patterns.h"
 #include "features/profile.h"
 #include "engine/quake_common.h"
+#include "features/rcon_send.h"
 #include "features/reliable.h"
 #include "features/scoreboard.h"
 #include "features/steam_query_limit.h"
@@ -165,7 +166,8 @@ static void DrainFinishedDemos(void) {
 
     demo_finished_t done;
     while (Demo_PollFinished(&done)) {
-        if (done.failed) {
+        // A failed flush leaves the segment recording.
+        if (done.failed && !done.flushed) {
             Demo_AbandonSlot(done.slot, done.gen);
         }
     }
@@ -302,7 +304,10 @@ void __cdecl My_SV_UpdateUserinfo_f(client_t* cl) {
 
 void __cdecl My_SV_ExecuteClientCommand(client_t* cl, char* s, qboolean clientOK) {
     char* res = s;
-    if (clientOK && cl->gentity) {
+    // No dispatch while the game module is going away: G_ShutdownGame still runs bot client
+    // commands after My_G_ShutdownGame has NULLed g_entities, and every handler builds a
+    // Player from it. See vm_rehooking in common.h.
+    if (clientOK && cl->gentity && !atomic_load_explicit(&vm_rehooking, memory_order_acquire)) {
         res = ClientCommandDispatcher(cl - svs->clients, s);
         if (!res) {
             return;
@@ -442,6 +447,11 @@ static void DispatchFinishedDemos(void) {
 
     demo_finished_t done;
     while (Demo_PollFinished(&done)) {
+        // A flush leaves the segment recording, so it gets neither the abandon nor demo_finished.
+        if (done.flushed) {
+            DemoFlushedDispatcher(done.slot, done.path, done.bytes, done.failed);
+            continue;
+        }
         if (done.failed) {
             Demo_AbandonSlot(done.slot, done.gen);
         }
@@ -450,7 +460,8 @@ static void DispatchFinishedDemos(void) {
 
     unsigned dropped = Demo_TakeDroppedCount();
     if (dropped) {
-        DebugPrint("demo: %u completion(s) dropped; a demo_finished event was missed\n", dropped);
+        DebugPrint("demo: %u completion(s) dropped; a demo_finished or demo_flushed event was missed\n",
+                   dropped);
     }
 }
 
@@ -689,6 +700,9 @@ void __cdecl My_G_RunFrame(int time) {
         PROF_BEGIN(t_stream);
         Stream_Frame();
         PROF_END(PROF_STREAM_FRAME, t_stream);
+
+        Demo_Frame();
+        RconSend_Frame();
     }
 
     G_RunFrame(time);

@@ -971,6 +971,25 @@ def handle_demo_finished(client_id, path, size, discarded, failed):
         minqlxtended.log_exception()
         return True
 
+def handle_demo_flushed(client_id, path, size, failed):
+    """Called once the demo writer has flushed a segment that is still recording.
+
+    :param client_id: The client slot the demo is being recorded from.
+    :type client_id: int
+    :param path: The ``.part`` file being written, or None if the flush failed.
+    :type path: str | None
+    :param size: How many bytes at the start of ``path`` are a whole demo.
+    :type size: int
+    :param failed: True if the segment had closed by then or the writer hit an error.
+    :type failed: bool
+
+    """
+    try:
+        return minqlxtended.EVENT_DISPATCHERS["demo_flushed"].dispatch(client_id, path, size, failed)
+    except:
+        minqlxtended.log_exception()
+        return True
+
 def handle_demo_stream(connected, endpoint, error):
     """Called when the live demo stream's link to the relay comes up or goes down.
 
@@ -1076,6 +1095,7 @@ def register_handlers():
     minqlxtended.register_handler("kamikaze_explode", handle_kamikaze_explode)
 
     minqlxtended.register_handler("demo_finished", handle_demo_finished)
+    minqlxtended.register_handler("demo_flushed", handle_demo_flushed)
     minqlxtended.register_handler("demo_stream", handle_demo_stream)
 
     minqlxtended.register_handler("player_death", handle_player_death)

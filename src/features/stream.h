@@ -95,6 +95,10 @@ int Stream_Want(int slot, int is_gamestate, client_t *client);
 void Stream_Block(int slot, int seq, int is_gamestate, client_t *client, const unsigned char *data,
                   uint32_t len);
 
+// A block of server commands only, from demos.c, queued ahead of the block that ends a skipped map
+// load. Same failure handling as Stream_Block.
+void Stream_CatchupBlock(int slot, int seq, const unsigned char *data, uint32_t len);
+
 // Once per game frame, before the engine's own frame. Publishes map changes and configstrings,
 // and sets up the forced full snapshots a resync needs.
 void Stream_Frame(void);
