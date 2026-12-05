@@ -23,6 +23,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <unistd.h>
 
 #include "common.h"
+#include "HDE/hde64.h"
 #include "protect.h"
 #include "trampoline.h"
 
@@ -137,6 +138,26 @@ static trmp_pool_t* pool_for(pint target) {
     return NULL;
 }
 
+// The relocation stopped at `last`, a ret or jmp inside the first JUMP_SIZE bytes. Nothing after
+// it runs unless something jumps there, so the JMP_ABS may cover it when it's only padding (90,
+// 66 90, 0F 1F /0 or CC). Returns where the padding reaches JUMP_SIZE, else 0.
+// SV_HandleSteamPacket needs this: a 13-byte early return and a 3-byte nop before its body.
+static int PaddedPrologueEnd(const uint8_t* target, int last) {
+    int end = last;
+    for (int terminator = 1; end < (int)JUMP_SIZE; terminator = 0) {
+        hde64s hs;
+        hde64_disasm(target + end, &hs);
+        if (hs.flags & F_ERROR) {
+            return 0;
+        }
+        if (!terminator && hs.opcode != 0x90 && hs.opcode != 0xCC && !(hs.opcode == 0x0F && hs.opcode2 == 0x1F)) {
+            return 0;
+        }
+        end += hs.len;
+    }
+    return end;
+}
+
 int Hook(void* target, void* replacement, void** func_ptr) {
     TRAMPOLINE ct;
     int res;
@@ -179,12 +200,13 @@ int Hook(void* target, void* replacement, void** func_ptr) {
     // and may straddle a page boundary, so protect every page the write touches.
     int difference = ct.oldIPs[ct.nIP - 1];
 
-    // CreateTrampolineFunction stops early on a RIP-relative FF /4 jump, an unconditional
-    // jump out of the function, or a RET, so it can relocate fewer bytes than the JMP_ABS
-    // about to go over the prologue. Writing anyway would point the trampoline's tail jump
-    // into the middle of that JMP_ABS, executing an address immediate as code.
+    // CreateTrampolineFunction stops at a ret or an unconditional jump, so `difference` can fall
+    // short of the JMP_ABS. We only write over what follows if it's padding.
     if (difference < (int)JUMP_SIZE) { // cast: JUMP_SIZE is a sizeof, so unsigned
-        return -13; // prologue too short to patch safely.
+        difference = PaddedPrologueEnd((const uint8_t*)target, difference);
+        if (!difference) {
+            return -13; // prologue too short to patch safely.
+        }
     }
 
     page_protection_t saved;
