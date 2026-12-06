@@ -18,7 +18,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef RELIABLE_H
 #define RELIABLE_H
 
-#include "engine/quake_common.h"
+#include "engine/server.h"
 
 /*
  * Backpressure for the engine's reliable server-command channel. Every client_t has a 64-slot
@@ -29,8 +29,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *
  * This sits in My_SV_SendServerCommand, spreading a burst over several frames and merging
  * consecutive broadcast prints into as few commands as the engine's 1022-character limit allows.
- * Commands the client's state machine depends on are never touched, configstrings included, so a
- * configstring flood is the one burst this cannot pace. "qlx_reliable" can only measure it.
+ *
+ * Configstring updates are paced per client. Once a client is past the watermark its updates are
+ * held and released as it acknowledges, and a newer update for an index already held replaces
+ * the held one. Kicking thirty bots in a frame writes the two leader names thirty times each,
+ * and a client behind on its ring gets each of them once. Long configstrings (bcs0/1/2) and
+ * every other command the client's state machine reads go out untouched.
  *
  * These functions re-enter each other, despite being game-thread only. Releasing a command
  * reaches Com_Printf, which is hooked, so a console_print handler runs from inside the flush and
@@ -47,6 +51,7 @@ qboolean Reliable_Intercept(client_t* cl, const char* cmd);
 void Reliable_Flush(void);          // release what is due; call once per game frame
 void Reliable_ClientGone(int slot); // forget anything still queued for that slot
 void Reliable_Reset(void);          // map change: queued output is stale, drop it
+void Reliable_SendHeld(void);       // send every held configstring update now
 void Reliable_Report(void);         // "qlx_reliable" console output
 
 // What Reliable_Status snapshots: the counters Reliable_Report prints, plus the live
@@ -55,9 +60,9 @@ typedef struct {
     int enabled;       // the guard cvar, and the engine pointers it needs
     int watermark;     // backlog depth where pacing starts
     int burst;         // commands released per frame once pacing has started
-    int waiting;       // commands held in the queue right now
+    int waiting;       // commands held right now, configstring updates included
     unsigned queued;   // commands held back at least one frame, since map start
-    unsigned merged;   // broadcast prints folded into a preceding batch
+    unsigned merged;   // prints folded into a preceding batch, and configstring updates replaced by a newer one
     unsigned bypassed; // sent straight through, unpaced, because the queue was full
     int backlog;       // deepest live reliableSequence - reliableAcknowledge right now
     int worst_backlog; // deepest ever seen this map
