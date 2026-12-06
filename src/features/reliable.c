@@ -275,6 +275,7 @@ static qboolean hold_cs(int slot, int index, const char* cmd, int backlog) {
         }
         char* copy = strdup(cmd);
         if (!copy) {
+            forget_cs_at(slot, i); // the caller sends the new value, so the old one must not follow it
             return qfalse;
         }
         free(rel_cs[slot].items[i].cmd);
@@ -309,11 +310,12 @@ static qboolean hold_cs(int slot, int index, const char* cmd, int backlog) {
     return qtrue;
 }
 
-// Sends held configstring updates to every client with room for them. With everything set, room
-// is not asked about and every client gets all of theirs.
+// Sends held configstring updates to every client with room for them. With everything set, each
+// client is filled to just short of its ring, and the rest waits for the next call.
 static void release_cs(qboolean everything) {
+    int room = everything ? RELIABLE_RING - 8 : watermark();
     for (int slot = 0; rel_cs_total > 0 && slot < MAX_CLIENTS; slot++) {
-        int budget = everything ? MAX_CONFIGSTRINGS : burst();
+        int budget = everything ? RELIABLE_RING : burst();
         // Read again every time round. A send that overflows the ring drops the client, and
         // Reliable_ClientGone then frees this list.
         while (rel_cs[slot].count > 0 && budget-- > 0) {
@@ -322,7 +324,7 @@ static void release_cs(qboolean everything) {
                 forget_all_cs(slot); // their next gamestate carries every configstring
                 break;
             }
-            if (!everything && backlog_of(cl) >= watermark()) {
+            if (backlog_of(cl) >= room) {
                 break;
             }
 
@@ -355,14 +357,36 @@ static qboolean enqueue(int slot, const char* cmd, int backlog) {
     return qtrue;
 }
 
+// A configstring update on its way out now replaces any held for the same index.
+static void supersede_cs(int slot, const char* cmd) {
+    int index = cs_index(cmd, "cs");
+    if (index < 0) {
+        index = cs_index(cmd, "bcs0");
+    }
+    if (index < 0) {
+        return;
+    }
+    for (int i = (slot >= 0 ? slot : 0); i < (slot >= 0 ? slot + 1 : MAX_CLIENTS); i++) {
+        forget_cs(i, index);
+    }
+}
+
 qboolean Reliable_Intercept(client_t* cl, const char* cmd) {
-    if (!enabled() || !cmd || !cmd[0]) {
+    if (!cmd || !cmd[0] || !svs || !svs->clients || !sv_maxclients) {
         return qfalse;
     }
 
     int slot = cl ? (int)(cl - svs->clients) : -1;
-    if (slot < -1 || slot >= sv_maxclients->integer) {
+    if (slot < -1 || slot >= sv_maxclients->integer || slot >= MAX_CLIENTS) {
         return qfalse; // not one of ours; let the engine deal with it
+    }
+
+    // Turned off with updates still held. They drain from Reliable_Flush.
+    if (!enabled()) {
+        if (rel_cs_total) {
+            supersede_cs(slot, cmd);
+        }
+        return qfalse;
     }
 
     // The engine drops anything this long outright, and queueing it would truncate it into
@@ -383,13 +407,8 @@ qboolean Reliable_Intercept(client_t* cl, const char* cmd) {
     if (index >= 0 && slot >= 0) {
         return hold_cs(slot, index, cmd, backlog);
     }
-    if (index < 0) {
-        index = cs_index(cmd, "bcs0");
-    }
-    if (index >= 0 && rel_cs_total) {
-        for (int i = (slot >= 0 ? slot : 0); i < (slot >= 0 ? slot + 1 : MAX_CLIENTS); i++) {
-            forget_cs(i, index);
-        }
+    if (rel_cs_total) {
+        supersede_cs(slot, cmd);
     }
 
     if (!is_cosmetic(cmd)) {
@@ -504,13 +523,13 @@ void Reliable_Reset(void) {
     for (int slot = 0; slot < MAX_CLIENTS; slot++) {
         forget_all_cs(slot);
     }
+    Reliable_ResetCounters();
+}
+
+void Reliable_ResetCounters(void) {
     rel_head = rel_count = rel_sent_this_frame = rel_warned = 0;
     memset(&rel_stats, 0, sizeof(rel_stats));
     rel_stats.worst_slot = -1;
-}
-
-void Reliable_SendHeld(void) {
-    release_cs(qtrue);
 }
 
 void Reliable_Status(reliable_status_t* out) {

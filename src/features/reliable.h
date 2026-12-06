@@ -51,7 +51,7 @@ qboolean Reliable_Intercept(client_t* cl, const char* cmd);
 void Reliable_Flush(void);          // release what is due; call once per game frame
 void Reliable_ClientGone(int slot); // forget anything still queued for that slot
 void Reliable_Reset(void);          // map change: queued output is stale, drop it
-void Reliable_SendHeld(void);       // send every held configstring update now
+void Reliable_ResetCounters(void);  // "qlx_reliable reset": as above, keeping held configstrings
 void Reliable_Report(void);         // "qlx_reliable" console output
 
 // What Reliable_Status snapshots: the counters Reliable_Report prints, plus the live

@@ -209,10 +209,8 @@ void __cdecl StreamCommand(void) {
 // and what the guard has had to do about it. See reliable.h.
 void __cdecl ReliableCommand(void) {
     if (Cmd_Argc() > 1 && !strcmp(Cmd_Argv(1), "reset")) {
-        // Reliable_Reset is the map-change hook, so it drops whatever is still queued as
-        // well as the counters. A held configstring update has to reach its client first.
-        Reliable_SendHeld();
-        Reliable_Reset();
+        // Held configstring updates stay. Each has to reach its client, at the guard's pace.
+        Reliable_ResetCounters();
         ENGINE_PRINTF("Counters reset, queued commands dropped.\n");
         return;
     }
