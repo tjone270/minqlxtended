@@ -1615,7 +1615,11 @@ static int Demo_Want(int slot, int is_gamestate, client_t* client) {
         }
         demo_gen[slot]++;
         demo_active[slot] = 1;
-        snprintf(demo_path[slot], sizeof(demo_path[slot]), "%s", path);
+        if (plen > sizeof(demo_path[slot])) {
+            plen = sizeof(demo_path[slot]);
+        }
+        memcpy(demo_path[slot], path, plen);
+        demo_path[slot][plen - 1] = '\0';
         if (input) {
             input_begin(slot, input);
         }
