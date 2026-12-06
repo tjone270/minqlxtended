@@ -32,7 +32,7 @@ sequences and engine types are all read back out of the source. Signatures are n
 strings give arity but no argument names, so SIGNATURES below is hand-maintained and render()
 checks it against the method table.
 
-The package must not republish the constants _enums.py owns, so the import block names what
+The package must not republish the constants that belong to _enums.py, so the import block names what
 it takes, using _enums.OWNED_PREFIXES and OWNED_NAMES.
 """
 
@@ -46,7 +46,7 @@ REPO = os.path.dirname(HERE)
 EMBED = os.path.join(REPO, "src", "python", "python_embed.c")
 OBJECTS = os.path.join(REPO, "src", "python", "python_objects.c")
 FIELDS = os.path.join(REPO, "src", "python", "engine_fields.h")
-# Top-level, not a submodule of the package. Put python/ on MYPYPATH and this answers.
+# Top-level, outside the package. Put python/ on MYPYPATH and this answers.
 OUT = os.path.join(REPO, "python", "_minqlxtended.pyi")
 
 INIT = os.path.join(REPO, "python", "minqlxtended", "__init__.py")
@@ -73,8 +73,9 @@ KIND_TYPES = {
     "WEAPONS": "Weapons",
     "ENTREF": "Entity | None",
     "ENTREFARR": "tuple[Entity | None, ...]",
-    # The raw address, or None. See QLX_GETSET_FNPTR in python_objects.c.
-    "FNPTR": "int | None",
+    # The raw address, the Python function assigned, or None. See QLX_GETSET_FNPTR in
+    # python_objects.c.
+    "FNPTR": "Callable[..., Any] | int | None",
 }
 
 # Kinds whose QLX_SETTER_* expands to NULL, so the stub emits them as read-only properties.
@@ -200,8 +201,15 @@ SIGNATURES = {
     "drop_holdable": "(client_id: int, /) -> bool",
     "callvote": "(vote: str, display: str, time: int = ..., caller_id: int = ..., /) -> None",
     "player_spawn": "(client_id: int, /) -> bool",
+    "set_spectating": "(client_id: int, target_id: int, /) -> None",
+    "speed_factor": "(client_id: int, factor: float = ..., /) -> float",
+    "hold_speed": "(client_id: int, value: int | None = ..., /) -> int | None",
+    "hold_gravity": "(client_id: int, value: int | None = ..., /) -> int | None",
+    "air_control": "(client_id: int, keep: int = ..., /) -> int",
+    "spectate_lock": "(client_id: int, target_id: int = ..., /) -> int",
     "destroy_kamikaze_timers": "() -> bool",
-    "spawn_item": "(item_id: int, x: int, y: int, z: int, /) -> bool",
+    "spawn_item": ("(item_id: int, x: int, y: int, z: int, velocity: Sequence[float] | None = ..., /) "
+                   "-> Entity"),
     "add_event": "(entity_id: int, event: int, event_parm: int = ..., /) -> None",
     "remove_dropped_items": "() -> bool",
     "slay_with_mod": "(client_id: int, mod: int, /) -> bool",
@@ -209,7 +217,7 @@ SIGNATURES = {
     "dev_print_items": "() -> None",
     "force_weapon_respawn_time": "(respawn_time: int, /) -> bool",
     "player_expanded_stats": "(client_id: int, /) -> PlayerExpandedStats | None",
-    "start_demo": "(client_id: int, /) -> bool",
+    "start_demo": "(client_id: int, ucmd: int = ..., /) -> bool",
     "stop_demo": "(client_id: int, /) -> bool",
     "demo_status": "(client_id: int, /) -> DemoStatus",
     "flush_demo": "(client_id: int, /) -> bool",
@@ -218,6 +226,8 @@ SIGNATURES = {
                  "max_bytes: int = ..., /) -> None"),
     "demo_index": "(path: str, /) -> tuple[DemoScan, list[tuple[int, int, int, int]]]",
     "reliable_status": "() -> ReliableStatus",
+    "input_stats": "(client_id: int, /) -> InputStats",
+    "aim_stats": "(client_id: int, /) -> list[AimStats]",
     "start_stream": "(client_id: int, /) -> bool",
     "stop_stream": "(client_id: int, /) -> bool",
     "stream_status": "() -> StreamStatus",
@@ -228,6 +238,18 @@ SIGNATURES = {
                      "Sequence[float]] | None = ..., /) -> Entity | None"),
     "link_entity": "(entity_id: int, /) -> bool",
     "unlink_entity": "(entity_id: int, /) -> bool",
+    "fire_missile": ("(kind: str, origin: Sequence[float], direction: Sequence[float], "
+                     "owner: int = ..., /) -> Entity"),
+    "temp_entity": "(event: int, origin: Sequence[float], event_parm: int = ..., /) -> Entity",
+    "trace": ("(start: Sequence[float], end: Sequence[float], mins: Sequence[float] | None = ...,\n"
+              "          maxs: Sequence[float] | None = ..., skip: int = ..., mask: int = ..., /) "
+              "-> TraceResult"),
+    "damage": ("(target: int, amount: int, attacker: int = ..., inflictor: int = ...,\n"
+               "           direction: Sequence[float] | None = ..., point: Sequence[float] | None = ...,\n"
+               "           flags: int = ..., mod: int = ..., /) -> None"),
+    "radius_damage": ("(origin: Sequence[float], amount: int, radius: int, attacker: int = ...,\n"
+                      "                  ignore: int = ..., mod: int = ..., /) -> int"),
+    "teleport": "(client_id: int, origin: Sequence[float], angles: Sequence[float], /) -> None",
     # Pre-wrapped: the renderer writes each of these out as it stands.
     "entities": ("(inuse: bool = ..., etype: int | None = ..., start: int = ...,\n"
                  "             stop: int = ..., classname: str | None = ...) "

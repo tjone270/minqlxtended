@@ -36,7 +36,8 @@ REPO = os.path.dirname(HERE)
 
 HOOKS = os.path.join(REPO, "src", "server", "hooks.c")
 ENGINE_FIELDS = os.path.join(REPO, "src", "python", "engine_fields.h")
-QUAKE_COMMON = os.path.join(REPO, "src", "engine", "quake_common.h")
+ENGINE_HEADERS = [os.path.join(REPO, "src", "engine", name)
+                  for name in ("shared.h", "protocol.h", "server.h", "game.h")]
 EMBED = os.path.join(REPO, "src", "python", "python_embed.c")
 MAPINFO = os.path.join(REPO, "python", "minqlxtended", "_mapinfo.py")
 OBJECTS = os.path.join(REPO, "src", "python", "python_objects.c")
@@ -45,7 +46,7 @@ CONFIGSTRING = os.path.join(REPO, "python", "minqlxtended", "_configstring.py")
 # NULL before the first map and for the whole of every reload, so an ungated read segfaults.
 GAME_MODULE_GLOBALS = ("g_entities", "level", "bg_itemlist")
 
-# Structs a Python setter writes into, each needing a size in quake_common.h taken from the
+# Structs a Python setter writes into, each needing a size in src/engine/ taken from the
 # binary. entityState_t/entityShared_t are absent: gentity_t embeds and bounds them.
 NEED_END_BOUND = {
     "level_locals_t",
@@ -124,6 +125,10 @@ def read(path):
         return f.read()
 
 
+def read_engine_headers():
+    return "\n".join(read(path) for path in ENGINE_HEADERS)
+
+
 def check_configstring_skip_list(fail):
     """The indices My_SV_SetConfigstring bypasses, against the set the cache refuses to hold.
     A skipped configstring never reaches the cache's invalidation, so caching one serves a
@@ -140,7 +145,7 @@ def check_configstring_skip_list(fail):
     from_c = {single} | set(range(low, high))
 
     py = read(CONFIGSTRING)
-    consts = dict(re.findall(r"^#define CS_(\w+) (\d+)", read(QUAKE_COMMON), re.M))
+    consts = dict(re.findall(r"^#define CS_(\w+) (\d+)", read_engine_headers(), re.M))
     names = re.search(r"_UNDISPATCHED = frozenset\(\[minqlxtended\.CS_(\w+)\]\) \| frozenset\(\s*"
                       r"range\(minqlxtended\.CS_(\w+), minqlxtended\.CS_(\w+)\)", py)
     if not names:
@@ -153,7 +158,7 @@ def check_configstring_skip_list(fail):
         py_low = int(consts[names.group(2)])
         py_high = int(consts[names.group(3)])
     except KeyError as exc:
-        fail(f"_UNDISPATCHED names {exc}, which quake_common.h does not define")
+        fail(f"_UNDISPATCHED names {exc}, which src/engine/shared.h does not define")
         return
 
     from_py = {botinfo} | set(range(py_low, py_high))
@@ -168,11 +173,11 @@ def check_writable_structs_have_an_end_bound(fail):
     An offset assert only says a field is where we think it is; a size says the struct ends
     where we think it does. level_locals_t carried a phantom trailing field for exactly as
     long as it had no size assert."""
-    header = read(QUAKE_COMMON)
+    header = read_engine_headers()
     sized = set(re.findall(r"_Static_assert\(sizeof\((\w+)\) ==", header))
     for name in sorted(NEED_END_BOUND):
         if name not in sized:
-            fail(f"{name} has no _Static_assert(sizeof(...)) in quake_common.h, and Python can "
+            fail(f"{name} has no _Static_assert(sizeof(...)) in src/engine/, and Python can "
                  "write into it")
 
     # A size on its own proves nothing if it was read off this header rather than the binary.
@@ -223,7 +228,7 @@ def check_python_h_comes_first(fail):
     """Any TU reaching Python.h must reach it before every other include.
 
     It sets _POSIX_C_SOURCE and _XOPEN_SOURCE, so read second it redefines what features.h
-    set. Any include counts, not just a system one: game_events.c reached one via profile.h.
+    set. Any include counts, a project header as much as a system one: game_events.c reached one via profile.h.
     """
     entry = re.compile(r'^\s*#\s*include\s*[<"](Python\.h|python/pyminqlxtended\.h'
                        r'|pyminqlxtended\.h|python_objects\.h)[>"]')
