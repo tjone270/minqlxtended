@@ -145,6 +145,8 @@ void __cdecl My_G_InitGame(int levelTime, int randomSeed, int restart) {
 
 #ifndef NOPY
     // The game reads the map's entities inside G_InitGame, so plugins get them first.
+    // Ended first: a G_Error in the last load leaves our function in the table.
+    MapEntities_End();
     void** syscalls = VmSyscallTable();
     void** token    = syscalls ? &syscalls[RELOFFSET_SYSCALL_GETENTITYTOKEN / sizeof(void*)] : NULL;
     MapEntities_Begin(token && InImage((pint)*token) ? token : NULL);

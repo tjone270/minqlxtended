@@ -110,7 +110,8 @@ static PyObject* ToList(const tokens_t* t) {
             }
             PyObject* value = PyUnicode_DecodeLatin1(t->items[i + 1], (Py_ssize_t)strlen(t->items[i + 1]), NULL);
             PyObject* key   = PyUnicode_DecodeLatin1(t->items[i], (Py_ssize_t)strlen(t->items[i]), NULL);
-            int failed      = !key || !value || PyDict_SetItem(entity, key, value);
+            // The game reads the first of a repeated key.
+            int failed = !key || !value || !PyDict_SetDefault(entity, key, value);
             Py_XDECREF(key);
             Py_XDECREF(value);
             if (failed) {
@@ -132,7 +133,17 @@ malformed:
 
 // One key or value as a token. 0 with `why` set when the game would not take it.
 static int PushText(tokens_t* out, PyObject* obj, int* chars, const char** why) {
-    PyObject* text  = PyObject_Str(obj);
+    // A str as it is, and a plain number through str(). Nothing else, so no code of the
+    // handler's runs while its dict is being walked.
+    PyObject* text;
+    if (PyUnicode_Check(obj)) {
+        text = Py_NewRef(obj);
+    } else if (PyLong_CheckExact(obj) || PyFloat_CheckExact(obj)) {
+        text = PyObject_Str(obj);
+    } else {
+        *why = "a key or value is neither a str nor a number";
+        return 0;
+    }
     PyObject* bytes = text ? PyUnicode_AsLatin1String(text) : NULL;
     Py_XDECREF(text);
     if (!bytes) {
@@ -146,6 +157,8 @@ static int PushText(tokens_t* out, PyObject* obj, int* chars, const char** why) 
     int ok        = 0;
     if (strlen(s) != len) {
         *why = "a key or value holds a NUL";
+    } else if (s[0] == '}') {
+        *why = "a key or value starts with }, which the game reads as the end of the entity";
     } else if (len >= TOKEN_CHARS) {
         *why = "a key or value is 1024 characters or longer";
     } else if (!Tokens_Push(out, s)) {
