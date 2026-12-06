@@ -1350,7 +1350,8 @@ class FrameOverrunDispatcher(EventDispatcher):
 
 class DemoFinishedDispatcher(EventDispatcher):
     """Event that goes off when a server-side demo has been written and closed. Carries a
-    client id rather than a :class:`minqlxtended.Player`, since the player may have left."""
+    client id rather than a :class:`minqlxtended.Player`, since the player may have left. The
+    multi-POV recording (``sv_demoMultiPov``) has client id -1."""
     name = "demo_finished"
 
     @override
@@ -1361,7 +1362,7 @@ class DemoFinishedDispatcher(EventDispatcher):
 class DemoFlushedDispatcher(EventDispatcher):
     """Event that goes off when the demo writer has done a :func:`minqlxtended.flush_demo`. The
     first ``size`` bytes of ``path`` are a whole demo you can cut while the player is still
-    recorded. ``path`` is None if the flush failed."""
+    recorded. ``path`` is None if the flush failed. The multi-POV recording has client id -1."""
     name = "demo_flushed"
 
     @override

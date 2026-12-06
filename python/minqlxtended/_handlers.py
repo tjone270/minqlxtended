@@ -1103,7 +1103,7 @@ def handle_map_entities(entities):
 def handle_demo_finished(client_id, path, size, discarded, failed):
     """Called once the demo writer has closed a segment.
 
-    :param client_id: The client slot the demo was recorded from.
+    :param client_id: The client slot the demo was recorded from, or -1 for the multi-POV recording.
     :type client_id: int
     :param path: Where the demo ended up on disk.
     :type path: str
@@ -1125,7 +1125,7 @@ def handle_demo_finished(client_id, path, size, discarded, failed):
 def handle_demo_flushed(client_id, path, size, failed):
     """Called once the demo writer has flushed a segment that is still recording.
 
-    :param client_id: The client slot the demo is being recorded from.
+    :param client_id: The client slot the demo is being recorded from, or -1 for the multi-POV recording.
     :type client_id: int
     :param path: The ``.part`` file being written, or None if the flush failed.
     :type path: str | None
