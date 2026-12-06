@@ -32,6 +32,8 @@ typedef enum {
     PROF_FRAME_DISPATCH,  // FrameDispatcher: handle_frame, task drain, frame event.
     PROF_DEMO_DISPATCH,   // DispatchFinishedDemos.
     PROF_DEMO_CAPTURE,    // Demo_Capture, once per outgoing message per recorded client.
+    PROF_INPUT_CAPTURE,   // Demo_InputCapture, once per command run for a slot writing a .ucmd_91.
+    PROF_INPUT_RESULT,    // Demo_InputResult, after each such command when the file records results.
     PROF_STREAM_CAPTURE,  // Stream_Block, once per outgoing message per streamed client.
     PROF_STREAM_FRAME,    // Stream_Frame: publishing map changes and forcing resyncs.
     PROF_STREAM_STATE,    // StreamStateDispatcher, once per link transition.
@@ -50,6 +52,7 @@ typedef enum {
     PROF_CUSTOM_COMMAND,
     PROF_DEMO_FINISHED,
     PROF_DEMO_FLUSHED,
+    PROF_DEMO_INPUT_FINISHED,
     PROF_PLAYER_DEATH,
     PROF_ROUND_COUNTDOWN,
     PROF_ROUND_START,
@@ -70,7 +73,30 @@ typedef enum {
     PROF_DAMAGE,       // Gated: no samples at all unless something has hooked `damage`.
     PROF_CVAR_CHANGED, // Gated: no samples unless something has hooked `cvar_changed`.
     PROF_ITEM_TOUCH,   // Gated: no samples unless something has hooked `item_touch`.
-    PROF_GAME_EVENTS,  // GameEvents_Frame, the whole per-frame state poll.
+    // Gated as well, each on the event of the same name.
+    PROF_DAMAGE_APPLIED,
+    PROF_PLAYER_THINK,
+    PROF_INACTIVITY_WARNING,
+    PROF_INACTIVITY_KICK,
+    PROF_SPECTATE_CHANGE,
+    PROF_PLAYER_ITEMS_TOSS,
+    PROF_MEDAL,
+    PROF_FLAG_STATUS,
+    PROF_RACE_START,
+    PROF_RACE_CHECKPOINT,
+    PROF_RACE_FINISH,
+    PROF_RACE_ABORT,
+    PROF_INPUT_ANOMALY,
+    PROF_GAME_PAUSE,
+    PROF_GAME_UNPAUSE,
+    PROF_PLAYER_READY,
+    PROF_OVERTIME,
+    PROF_RESPAWN_DELAY,
+    PROF_TEAM_LOCK,
+    PROF_WORKSHOP_DOWNLOADED,
+    PROF_FRAME_OVERRUN,
+    PROF_GAME_EVENTS, // GameEvents_Frame, the whole per-frame state poll.
+    PROF_SCRIPTED,    // Python functions run as entity callbacks, summed.
     PROF_COUNT
 } prof_id_t;
 

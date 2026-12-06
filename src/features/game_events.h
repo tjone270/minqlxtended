@@ -26,18 +26,21 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // The objective counters in pers.teamState that CheckTeams watches, in report order. See the
 // Objective enum in _enums.py for the names.
 typedef enum {
-    OBJ_CAPTURE = 0,   // captures
-    OBJ_RETURN,        // flagrecovery
-    OBJ_ASSIST,        // assists
-    OBJ_BASE_DEFENSE,  // basedefense
+    OBJ_CAPTURE = 0,     // captures
+    OBJ_RETURN,          // flagrecovery
+    OBJ_ASSIST,          // assists
+    OBJ_BASE_DEFENSE,    // basedefense
     OBJ_CARRIER_DEFENSE, // carrierdefense
-    OBJ_FRAG_CARRIER,  // fragcarrier
+    OBJ_FRAG_CARRIER,    // fragcarrier
     OBJ_COUNT
 } objective_t;
 
 // Called once per frame from My_G_RunFrame, after the engine's own frame has run so
 // the state we read is post-tick.
 void GameEvents_Frame(void);
+
+// At the top of every server frame, for frame_overrun. `spawning` is set while a map loads.
+void GameEvents_FrameStart(int spawning);
 
 // Drops all cached state. Called on map load and on map_restart, since level and
 // g_entities are re-resolved and every client is re-seated.

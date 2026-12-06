@@ -25,7 +25,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "common.h"
 #include "profile.h"
-#include "engine/quake_common.h"
+#include "server/hooks.h"
 
 int prof_enabled = 0;
 
@@ -48,6 +48,8 @@ static const char* const prof_names[PROF_COUNT] = {
     "frame dispatch",
     "demo dispatch",
     "demo capture",
+    "input capture",
+    "input result",
     "stream capture",
     "stream frame",
     "stream state",
@@ -66,6 +68,7 @@ static const char* const prof_names[PROF_COUNT] = {
     "custom_command",
     "demo_finished",
     "demo_flushed",
+    "demo_input_finished",
     "player_death",
     "round_countdown",
     "round_start",
@@ -86,7 +89,29 @@ static const char* const prof_names[PROF_COUNT] = {
     "damage",
     "cvar_changed",
     "item_touch",
+    "damage_applied",
+    "player_think",
+    "inactivity_warning",
+    "inactivity_kick",
+    "spectate_change",
+    "player_items_toss",
+    "medal",
+    "flag_status",
+    "race_start",
+    "race_checkpoint",
+    "race_finish",
+    "race_abort",
+    "input_anomaly",
+    "game_pause",
+    "game_unpause",
+    "player_ready",
+    "overtime",
+    "respawn_delay",
+    "team_lock",
+    "workshop_downloaded",
+    "frame_overrun",
     "game event poll",
+    "entity scripts",
 };
 
 // prof_names and prof_id_t are parallel arrays, so a probe added to one and not the other
@@ -153,7 +178,7 @@ void Profile_Report(void) {
     uint64_t elapsed_ms = prof_elapsed() / 1000000ull;
 
     ENGINE_PRINTF("minqlxtended profiler: %s, %llu.%03llus sampled\n", prof_enabled ? "on" : "off",
-               (unsigned long long)(elapsed_ms / 1000), (unsigned long long)(elapsed_ms % 1000));
+                  (unsigned long long)(elapsed_ms / 1000), (unsigned long long)(elapsed_ms % 1000));
     ENGINE_PRINTF("%-22s %10s %8s %12s %10s %10s\n", "probe", "count", "per sec", "total ms", "mean us", "max us");
 
     for (int i = 0; i < PROF_COUNT; i++) {
@@ -167,15 +192,15 @@ void Profile_Report(void) {
         uint64_t mean_ns     = slot->total_ns / slot->count;
 
         ENGINE_PRINTF("%-22s %10llu %6llu.%1llu %8llu.%03llu %7llu.%02llu %7llu.%02llu\n", prof_names[i],
-                   (unsigned long long)slot->count, (unsigned long long)(per_sec_x10 / 10), (unsigned long long)(per_sec_x10 % 10),
-                   (unsigned long long)(slot->total_ns / 1000000ull), (unsigned long long)((slot->total_ns % 1000000ull) / 1000ull),
-                   (unsigned long long)(mean_ns / 1000ull), (unsigned long long)((mean_ns % 1000ull) / 10ull),
-                   (unsigned long long)(slot->max_ns / 1000ull), (unsigned long long)((slot->max_ns % 1000ull) / 10ull));
+                      (unsigned long long)slot->count, (unsigned long long)(per_sec_x10 / 10), (unsigned long long)(per_sec_x10 % 10),
+                      (unsigned long long)(slot->total_ns / 1000000ull), (unsigned long long)((slot->total_ns % 1000000ull) / 1000ull),
+                      (unsigned long long)(mean_ns / 1000ull), (unsigned long long)((mean_ns % 1000ull) / 10ull),
+                      (unsigned long long)(slot->max_ns / 1000ull), (unsigned long long)((slot->max_ns % 1000ull) / 10ull));
     }
 
     if (!prof_enabled) {
         ENGINE_PRINTF("Profiler is off. Use \"qlx_prof on\" to start sampling.\n");
     }
     ENGINE_PRINTF("Read the max column first; it is the jitter that costs frames. Totals for nested\n"
-               "dispatches overlap, so do not sum them. \"frame\" includes the engine's own work.\n");
+                  "dispatches overlap, so do not sum them. \"frame\" includes the engine's own work.\n");
 }

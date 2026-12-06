@@ -18,9 +18,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // First, ahead of any system header: Python.h sets _POSIX_C_SOURCE and _XOPEN_SOURCE.
 #include "python/pyminqlxtended.h"
 
+#include "engine/game.h"
+#include "fps.h"
 #include "game_events.h"
+#include "player_events.h"
 #include "profile.h"
-#include "engine/quake_common.h"
+#include "server/dllmain.h"
 
 // Cached state. Game thread only, so no locking. GameEvents_Reset clears all of it, on map load
 // and on map_restart.
@@ -29,8 +32,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 static roundStateState_t last_round_state;
 
 // The round number reported for round_start, held so round_end reports the same one. The engine's
-// counter moves on some draw paths and not others, so re-reading it at the end would have the two
-// disagree about the round they both describe.
+// counter moves on some draw paths and not others, so re-reading it at the end could give the two
+// different numbers for the same round.
 static int current_round;
 
 // level.warmupTime as of last frame. GameEvents_Reset seeds it rather than leaving it to the first
@@ -86,6 +89,25 @@ static int last_vote_yes;
 static int last_vote_no;
 static char last_vote_string[MAX_STRING_CHARS];
 
+// level.timePauseBegin, level.timeOvertime and level.suddenDeathRespawnDelay as of last frame.
+static int last_pause_begin;
+static int last_overtime;
+static int last_respawn_delay;
+
+// mp_teamLocked for red and blue as of last frame, -1 before the first look. Kept across a
+// map change, so a lock the new map came up without is reported as an unlock.
+static int last_team_locked[2] = {-1, -1};
+
+// pers.ready per client slot, with team_tracked[] as the baseline flag.
+static int last_ready[MAX_CLIENTS];
+
+// When the last frame started, in Profile_Now's nanoseconds, and the late frames since
+// overrun_window began. All zero while nothing hooks frame_overrun.
+static uint64_t last_frame_ns;
+static uint64_t overrun_window;
+static int overrun_count;
+static double overrun_worst;
+
 void GameEvents_Reset(void) {
     last_round_state         = PREGAME;
     last_intermission_queued = 0;
@@ -103,6 +125,13 @@ void GameEvents_Reset(void) {
     last_vote_no        = 0;
     last_vote_string[0] = '\0';
 
+    // G_InitGame clears the level, a pause with it, and no frame sees that happen.
+    last_pause_begin   = 0;
+    last_overtime      = 0;
+    last_respawn_delay = 0;
+    last_frame_ns      = 0;
+    overrun_count      = 0;
+
     for (int i = 0; i < TEAM_NUM_TEAMS; i++) {
         last_team_scores[i] = 0;
     }
@@ -112,6 +141,7 @@ void GameEvents_Reset(void) {
         team_tracked[i]    = 0;
         revert_pending[i]  = -1;
         revert_deadline[i] = 0;
+        last_ready[i]      = 0;
 
         for (int j = 0; j < OBJ_COUNT; j++) {
             last_objective[i][j] = 0;
@@ -253,7 +283,7 @@ static void CheckVote(void) {
 
     if (now && !last_vote_time) {
         // pendingVoteCaller is the engine's own record, so a plugin-called vote reports
-        // whatever callvote() was told and an engine-started one reports nobody.
+        // whatever callvote() was told and an engine-started one reports no one.
         VoteStartedDispatcher(level->pendingVoteCaller, level->voteString);
     } else if (!now && last_vote_time) {
         // A non-zero voteExecuteTime distinguishes a pass. In qagame 1069 every resolution path
@@ -274,6 +304,65 @@ static void CheckVote(void) {
         last_vote_no  = level->voteNo;
         strncpy(last_vote_string, level->voteString, sizeof(last_vote_string) - 1);
         last_vote_string[sizeof(last_vote_string) - 1] = '\0';
+    }
+}
+
+// MP_Pause sets level.timePauseBegin and MP_PauseThink is the only thing that clears it, five
+// seconds after a timein.
+static void CheckPause(void) {
+    int begin = level->timePauseBegin;
+    if ((begin != 0) == (last_pause_begin != 0)) {
+        return;
+    }
+    last_pause_begin = begin;
+
+    if (!begin) {
+        GameUnpauseDispatcher();
+        return;
+    }
+
+    int caller  = -1;
+    int seconds = 0;
+    if (mp_unpauseTime) {
+        if (!*mp_pausedByServer) {
+            caller = *mp_pauseCaller;
+        }
+        if (*mp_unpauseTime > level->time) {
+            seconds = (*mp_unpauseTime - level->time + 500) / 1000;
+        }
+    }
+    GamePauseDispatcher(caller, seconds);
+}
+
+// G_RunFrame adds g_overtime seconds to level.timeOvertime each time the clock runs out on a tie.
+// Under g_suddenDeathRespawn it also raises the respawn delay step by step past the time limit;
+// the delay sits at g_respawn_delay_min until then.
+static void CheckOvertime(void) {
+    int overtime = level->timeOvertime;
+    if (overtime > last_overtime) {
+        OvertimeDispatcher((overtime - last_overtime) / 1000);
+    }
+    last_overtime = overtime;
+
+    int delay = level->suddenDeathRespawnDelay;
+    if (last_respawn_delay && delay > last_respawn_delay) {
+        RespawnDelayDispatcher(delay / 1000);
+    }
+    last_respawn_delay = delay;
+}
+
+// MP_LockOrUnlockTeam is the only writer, reached from the lock and unlock commands, a team
+// vote and the game's own unlock when a match ends.
+static void CheckTeamLocks(void) {
+    if (!mp_teamLocked) {
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        int locked = mp_teamLocked[TEAM_RED + i] != 0;
+        if (last_team_locked[i] >= 0 && locked != last_team_locked[i]) {
+            TeamLockDispatcher(TEAM_RED + i, locked);
+        }
+        last_team_locked[i] = locked;
     }
 }
 
@@ -316,6 +405,14 @@ static void CheckTeams(void) {
             last_objective[i][j] = objectives[j];
         }
 
+        // readyup, allready and the duel ready delay all write pers.ready and nothing else.
+        int ready = client->pers.ready != 0;
+        if (team_tracked[i] && ready != last_ready[i] && level->warmupTime &&
+            client->sess.sessionTeam != TEAM_SPECTATOR) {
+            PlayerReadyDispatcher(i, ready);
+        }
+        last_ready[i] = ready;
+
         team_t current = client->sess.sessionTeam;
 
         if (!team_tracked[i]) {
@@ -356,6 +453,43 @@ static void CheckTeams(void) {
     }
 }
 
+// Measured from one frame's start to the next, so it covers the snapshots, the engine's sleep and
+// anything the OS did to us. A frame is late when that is over twice its length.
+void GameEvents_FrameStart(int spawning) {
+    if (!frame_overrun_handler || spawning) {
+        last_frame_ns = 0;
+        overrun_count = 0;
+        return;
+    }
+
+    uint64_t now  = Profile_Now();
+    uint64_t last = last_frame_ns;
+    last_frame_ns = now;
+    if (!last) {
+        return;
+    }
+
+    double budget = Fps_FrameMs();
+    double took   = (double)(now - last) / 1e6;
+    if (took > budget * 2) {
+        if (!overrun_count) {
+            overrun_window = now;
+            overrun_worst  = 0;
+        }
+        overrun_count++;
+        if (took - budget > overrun_worst) {
+            overrun_worst = took - budget;
+        }
+    }
+
+    // At most one event a second.
+    if (overrun_count && now - overrun_window >= 1000000000ull) {
+        int count     = overrun_count;
+        overrun_count = 0;
+        FrameOverrunDispatcher(overrun_worst, count);
+    }
+}
+
 void GameEvents_Frame(void) {
     // level is resolved in InitializeVm, after the VM is mapped. G_RunFrame cannot run
     // before that, but a NULL deref on the frame path would take the server down.
@@ -371,7 +505,11 @@ void GameEvents_Frame(void) {
     CheckRoundState();
     CheckIntermission();
     CheckVote();
+    CheckPause();
+    CheckOvertime();
+    CheckTeamLocks();
     CheckTeams();
+    PlayerEvents_Frame();
 
     PROF_END(PROF_GAME_EVENTS, t_events);
 }
