@@ -449,7 +449,7 @@ class Plugin:
 
         Takes the names in the same shape :meth:`add_vote` takes them. Each alias is
         registered on its own, so naming one leaves the rest live. A vote is keyed by name
-        alone, so this can unregister a vote another plugin owns.
+        alone, so this can unregister another plugin's vote.
 
         :param name: The vote's name, or the list of names it was registered with.
         :type name: str, list, tuple
@@ -646,11 +646,11 @@ class Plugin:
         or Steam ID. Assumes [0, MAX_CLIENTS) to be a client ID
         and [64, inf) to be a Steam ID.
 
-        A Steam ID or a name that matches nobody returns None; a client ID in range whose
+        A Steam ID or a name that matches no one returns None; a client ID in range whose
         slot is empty raises. :meth:`resolve_player` covers both.
 
         :raises: minqlxtended.NonexistentPlayerError -- if *name* is a client ID and that
-            slot holds nobody.
+            slot is empty.
 
         """
         # In case 'name' isn't a string.
@@ -659,7 +659,7 @@ class Plugin:
         elif isinstance(name, int) and 0 <= name < minqlxtended.MAX_CLIENTS:
             return minqlxtended.Player(name)
 
-        # `is None`, since an explicitly empty list means "search nobody" and a truthiness
+        # `is None`, since an explicitly empty list means "search no one" and a truthiness
         # test would turn that into "search everybody".
         if player_list is None:
             players = cls.players()
@@ -714,7 +714,7 @@ class Plugin:
         elif isinstance(name, minqlxtended.Player):
             return name.id
 
-        # `is None`, since an explicitly empty list means "search nobody" and a truthiness
+        # `is None`, since an explicitly empty list means "search no one" and a truthiness
         # test would turn that into "search everybody".
         if player_list is None:
             players = cls.players()
@@ -743,7 +743,7 @@ class Plugin:
         :returns: A list of players that had that in their names.
 
         """
-        # `is None`, since an explicitly empty list means "search nobody" and a truthiness
+        # `is None`, since an explicitly empty list means "search no one" and a truthiness
         # test would turn that into "search everybody".
         if player_list is None:
             players = cls.players()
@@ -765,7 +765,7 @@ class Plugin:
     @classmethod
     def teams(cls, player_list: list["Player"] | None = None) -> dict[Any, list["Player"]]:
         """Get a dictionary with the teams as keys and players as values."""
-        # `is None`, since an explicitly empty list means "search nobody" and a truthiness
+        # `is None`, since an explicitly empty list means "search no one" and a truthiness
         # test would turn that into "search everybody".
         if player_list is None:
             players = cls.players()
@@ -1050,8 +1050,8 @@ class Plugin:
 
     # VOTES
     #
-    # Read from the level. The engine mirrors these into the CS_VOTE_* configstrings a
-    # frame later, so gating on those races the vote being detected. Both keep answering
+    # Read from the level. The engine copies these into the CS_VOTE_* configstrings a
+    # frame later, so reading those races the vote being detected. Both keep answering
     # for a server with no level rather than raising.
 
     @classmethod

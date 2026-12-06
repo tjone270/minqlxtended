@@ -624,7 +624,7 @@ class Game():
         :param player: The player to slap.
         :param damage: Health to take. 0, the default, slaps them unharmed.
         :type damage: int
-        :raises ValueError: if there is nobody alive in that slot.
+        :raises ValueError: if there is no one alive in that slot.
         """
         client_id = _client(player)
         entity = minqlxtended.Entity(client_id)

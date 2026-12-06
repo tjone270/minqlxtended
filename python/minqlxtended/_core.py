@@ -56,6 +56,8 @@ __all__ = (
     # Logging and diagnostics.
     "get_logger", "handle_exception", "log_exception", "perf_trampoline",
     "queued_handler", "threading_excepthook", "uptime",
+    # Models and sounds for spawned entities.
+    "model_index", "play_sound_at", "play_sound_on", "sound_index",
     # Server identity and state.
     "MapTitles", "map_titles", "owner", "plugins_version", "set_map_subtitles",
     "set_plugins_version",
@@ -224,7 +226,7 @@ _log_atexit_registered = False
 
 
 class _QueuedHandler(QueueHandler):
-    """A :class:`~logging.handlers.QueueHandler` that owns the listener thread servicing
+    """A :class:`~logging.handlers.QueueHandler` that holds the listener thread servicing
     it, and stops that thread when the handler is closed. See :func:`queued_handler`.
     """
 
@@ -527,6 +529,61 @@ def plugins_version() -> str:
 def _set_plugins_version(value: str) -> None:
     global _plugins_version
     _plugins_version = value
+
+
+def _resource_index(name: str, first: int, kind: str) -> int:
+    # Slot 0 means "none" to the game, and each table has 256 slots.
+    for index in range(1, 256):
+        current = minqlxtended.configstring(first + index)
+        if current == name:
+            return index
+        if not current:
+            minqlxtended.set_configstring(first + index, name)
+            return index
+    raise ValueError(f"All 255 {kind} slots are taken.")
+
+
+def model_index(name: str) -> int:
+    """The number clients know a model by, for ``Entity.s.modelindex``.
+
+    The game keeps a table of up to 255 models and sends it to every client. This finds
+    *name* in it, or adds it in the first free slot, and clients load it when the table
+    changes. A model nobody has, such as one from a pak the clients didn't download, shows
+    as nothing. The table starts again on every map.
+
+    :param name: The model's path, such as ``models/powerups/health/mega_cross.md3``.
+    :raises ValueError: When the table is full.
+    """
+    return _resource_index(name, minqlxtended.CS_MODELS, "model")
+
+
+def sound_index(name: str) -> int:
+    """The number clients know a sound by, as an event's parameter. See :func:`model_index`
+    for how the table works; sounds have one of their own.
+
+    :param name: The sound's path, such as ``sound/world/klaxon2.wav``.
+    :raises ValueError: When the table is full.
+    """
+    return _resource_index(name, minqlxtended.CS_SOUNDS, "sound")
+
+
+def play_sound_at(origin: typing.Sequence[float], name: str) -> None:
+    """Plays a sound at a point in the map, heard by whoever is near enough.
+
+    :param origin: Where, as three numbers.
+    :param name: The sound's path.
+    """
+    minqlxtended.temp_entity(minqlxtended.EntityEvent.GENERAL_SOUND, origin, sound_index(name))
+
+
+def play_sound_on(entity: typing.Any, name: str) -> None:
+    """Plays a sound from an entity, so it follows the entity as it moves.
+
+    :param entity: An ``Entity``, a player, or an entity number.
+    :param name: The sound's path.
+    """
+    number = getattr(entity, "number", getattr(entity, "id", entity))
+    minqlxtended.add_event(int(number), minqlxtended.EntityEvent.GENERAL_SOUND, sound_index(name))
 
 
 def map_titles() -> MapTitles:

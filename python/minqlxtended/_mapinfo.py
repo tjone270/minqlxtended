@@ -102,7 +102,7 @@ class ArenaInfo(typing.NamedTuple):
     gametypes: tuple[Gametype, ...]
     fraglimit: int | None
     timelimit: int | None
-    #: Every key/value pair as parsed, for the keys not modelled above. A read-only view of
+    #: Every key/value pair as parsed, for the keys with no field above. A read-only view of
     #: what the cache holds.
     raw: typing.Mapping[str, str]
     #: Where the entry came from: "<pk3>:<member>" or a loose file path.
@@ -333,7 +333,7 @@ def _read_bsp_entities(fileobj, source: str) -> str:
     """The entities lump of an IBSP file, as text.
 
     Reads forward only, since a zip member decompresses forward: header, lump directory,
-    then discard up to the lump.
+    then skip up to the lump.
     """
     header = fileobj.read(8)
     if len(header) < 8:
@@ -471,7 +471,7 @@ class _WorkshopScan(typing.NamedTuple):
     roots: tuple[str, ...]
     #: How many item ids the file named.
     listed: int
-    #: Ids with no directory under any root: configured, never installed.
+    #: Ids with no directory under any root: configured but not installed.
     missing: tuple[int, ...]
 
 

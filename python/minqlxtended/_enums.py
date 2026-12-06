@@ -48,11 +48,13 @@ __all__: tuple[str, ...] = (
     "ConnectionState",
     "CvarFlag",
     "DamageFlag",
+    "DemoInput",
     "DemoRequest",
     "EntityEffect",
     "EntityEvent",
     "EntityFlag",
     "EntityType",
+    "FlagStatus",
     "GameState",
     "Gametype",
     "Holdable",
@@ -63,6 +65,8 @@ __all__: tuple[str, ...] = (
     "MoverState",
     "Objective",
     "PersistantIndex",
+    "PmoveFlag",
+    "PmoveType",
     "Powerup",
     "Priority",
     "Privilege",
@@ -71,6 +75,7 @@ __all__: tuple[str, ...] = (
     "SayMode",
     "ServerFlag",
     "ServerState",
+    "SpectatorState",
     "StatIndex",
     "Team",
     "TrajectoryType",
@@ -428,6 +433,18 @@ class DemoRequest(enum.IntEnum):
     EXCLUDED = -1
 
 
+class DemoInput(enum.IntEnum):
+    """What a recorded player's ``.ucmd_91`` holds, for ``Player.record_demo(ucmd=...)``.
+    The Input Recording wiki page has the format."""
+
+    #: No ``.ucmd_91``.
+    NONE = 0
+    #: Every command the player ran.
+    COMMANDS = 1
+    #: The commands and what each did: movement, shots, traces and hits.
+    RESULTS = 2
+
+
 #: Cvar flags: ``CVAR_ARCHIVE``, ``CVAR_ROM`` and friends. ``IntFlag``, so they combine
 #: with ``|`` and a combination reprs as its parts.
 CvarFlag = _from_prefix("CvarFlag", "CVAR_", enum.IntFlag,
@@ -475,6 +492,20 @@ MoverState = _from_prefix("MoverState", "MOVER_")
 
 #: The ``mode`` argument the ``chat`` event's G_Say hook is given.
 SayMode = _from_prefix("SayMode", "SAY_")
+
+#: ``spectatorState_t``, on ``GameClient(n).sess.spectator_state``.
+SpectatorState = _from_prefix("SpectatorState", "SPECTATOR_")
+
+#: ``pmtype_t``, on ``GameClient(n).ps.pm_type``. ``NORMAL`` is alive and moving.
+PmoveType = _from_prefix("PmoveType", "PM_")
+
+#: ``PMF_*``, the bits of ``GameClient(n).ps.pm_flags``.
+PmoveFlag = _from_prefix("PmoveFlag", "PMF_", enum.IntFlag,
+                         "Movement flags, from pm_flags. Combine with |.")
+
+#: What the ``flag_status`` event reports. ``TAKEN_RED`` and ``TAKEN_BLUE`` are the one-flag
+#: gametypes saying which team is carrying it.
+FlagStatus = _from_prefix("FlagStatus", "FLAG_")
 
 
 # Indices into the three arrays on playerState_t. `GameClient(n).ps.stats`, `.persistant` and
@@ -595,8 +626,8 @@ _WEAPON_BY_SHORT = {short: weapon for weapon, short in _WEAPON_SHORT.items()}
 # can return and have silently ignored. Only naming the imports removes it.
 # --------------------------------------------------------------------------------------
 
-#: Prefixes of every ``_minqlxtended`` constant an enum here owns, with the enum that owns
-#: it.
+#: Prefixes of every ``_minqlxtended`` constant that belongs to an enum here, with that
+#: enum.
 OWNED_PREFIXES = {
     "RET_": Return,
     "PRI_": Priority,
@@ -620,9 +651,13 @@ OWNED_PREFIXES = {
     "TR_": TrajectoryType,
     "MOVER_": MoverState,
     "SAY_": SayMode,
+    "SPECTATOR_": SpectatorState,
+    "PM_": PmoveType,
+    "PMF_": PmoveFlag,
+    "FLAG_": FlagStatus,
 }
 
-#: The five ``clientState_t`` constants, which :class:`ConnectionState` owns. Named rather
+#: The five ``clientState_t`` constants, which belong to :class:`ConnectionState`. Named rather
 #: than prefixed, since ``CS_`` is two families: these and the ~79 configstring indices.
 #: ``CS_FREE`` and ``CS_SERVERINFO`` are both 0, so no single enum can hold the prefix.
 OWNED_NAMES = frozenset((

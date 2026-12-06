@@ -25,8 +25,8 @@ from typing import Any, Mapping
 from ._commands import center_print as _center_print
 from ._commands import re_color_tag as _re_color_code
 from ._enums import (ConnectionState, EntityEffect, EntityFlag, Holdable, Key,
-                     ModelIndex, Mod, PersistantIndex, Powerup, Privilege, ServerFlag,
-                     StatIndex, Team, Weapon)
+                     ModelIndex, Mod, PersistantIndex, PmoveFlag, Powerup, Privilege,
+                     ServerFlag, SpectatorState, StatIndex, Team, Weapon)
 
 __all__ = (
     "AbstractDummyPlayer",
@@ -416,7 +416,7 @@ class Player:
 
     @property
     def _live_entity(self) -> minqlxtended.Entity:
-        """:attr:`entity`, but raises for a slot with nobody in it."""
+        """:attr:`entity`, but raises for an empty slot."""
         entity = minqlxtended.Entity(self.id)
         if entity.client is None:
             raise minqlxtended.EngineStateError(
@@ -494,7 +494,7 @@ class Player:
         """The server's own round-trip measurement.
 
         Read from the connection. `PlayerStats.ping` is the game module's separate copy in
-        `ps.ping`, and the two can disagree.
+        `ps.ping`, and the two can differ.
         """
         return self.connection.ping
 
@@ -551,6 +551,10 @@ class Player:
             player.weapon = minqlxtended.Weapon.ROCKET_LAUNCHER
             player.weapon = minqlxtended.Weapon.from_short("rl")
 
+        The client names the weapon it has selected in every command it sends, and the game
+        switches back to that one within a few frames. A write lasts only when the player
+        can no longer select what they held, for instance after taking it out of
+        :attr:`weapons`.
         """
         return Weapon(self.gclient.ps.weapon)
 
@@ -753,20 +757,37 @@ class Player:
         self.gclient.ps.stats[StatIndex.ARMOR] = value
 
     @property
-    def speed(self):
+    def speed(self) -> int:
+        """The player's ground speed, 320 in most game types.
+
+        Assign a number and they are held at it until they disconnect or the map changes;
+        assign None to give it back to the game. The game writes ``g_speed`` into every
+        player before each move, so a write to ``gclient.ps.speed`` is gone a frame later.
+        :attr:`speed_factor` scales whatever this ends up as.
+
+        :raises: ValueError
+        """
         return self.gclient.ps.speed
 
     @speed.setter
-    def speed(self, value):
-        self.gclient.ps.speed = value
+    def speed(self, value: int | None) -> None:
+        minqlxtended.hold_speed(self.id, value)
 
     @property
-    def gravity(self):
+    def gravity(self) -> int:
+        """The gravity this player falls with, 800 unless ``g_gravity`` says otherwise.
+
+        Assign a number and this player alone is held at it until they disconnect or the map
+        changes; assign None to give it back to the game. Their own client predicts with
+        it, so nothing stutters.
+
+        :raises: ValueError
+        """
         return self.gclient.ps.gravity
 
     @gravity.setter
-    def gravity(self, value):
-        self.gclient.ps.gravity = value
+    def gravity(self, value: int | None) -> None:
+        minqlxtended.hold_gravity(self.id, value)
 
     def invulnerability(self, time: int) -> None:
         """Makes the player invulnerable for a while. Write-only; PlayerState doesn't carry it.
@@ -799,14 +820,20 @@ class Player:
         :func:`minqlxtended.next_frame`."""
         return minqlxtended.demo_status(self.id)
 
-    def record_demo(self) -> bool:
+    def record_demo(self, ucmd: minqlxtended.DemoInput | int | None = None) -> bool:
         """Records this player regardless of ``sv_demoRecord``. A demo has to begin at a
         gamestate, so for a player already in the game this takes effect at their next one.
         Game thread only, so marshal with :func:`minqlxtended.next_frame`.
 
+        :param ucmd: The player's ``.ucmd_91`` beside each demo, a :class:`DemoInput`. It wins
+            over what ``sv_demoRecord`` 2 and 3 ask for, until the player disconnects or this
+            is called again. None follows ``sv_demoRecord``. A segment's file is chosen at its
+            gamestate, so a new level applies from the player's next one, except that a level
+            of ``DemoInput.NONE``, set here or followed from ``sv_demoRecord``, also stops an
+            open ``.ucmd_91`` at their next command.
         :returns: bool -- True if a demo is already being written, False if it's only queued.
         """
-        return minqlxtended.start_demo(self.id)
+        return minqlxtended.start_demo(self.id, -1 if ucmd is None else int(ucmd))
 
     def stop_demo(self) -> bool:
         """Finalises any open demo, firing ``demo_finished``, and suppresses recording for
@@ -826,6 +853,32 @@ class Player:
         :returns: bool -- False if no demo is being written, or the writer's queue is full.
         """
         return minqlxtended.flush_demo(self.id)
+
+    @property
+    def aim_stats(self) -> list[minqlxtended.AimStats]:
+        """How this player's hitscan shots were aimed: a list of ``AimStats``, one for each of
+        machinegun, shotgun, lightning gun, railgun, chaingun and heavy machinegun they have
+        fired, with hits and misses apart. ``offset`` is the mean angle between the crosshair
+        and the nearest target as the shot went, ``turn`` how far the view moved in the 100 ms
+        before it, and ``step_max`` and ``steps`` how fast the quickest single command in that
+        time was.
+
+        Nothing judges these and there is no limit: a good player lands flick shots and tracks
+        closely. Read them next to a recording
+        (:meth:`record_demo` with ``ucmd=DemoInput.RESULTS``, then ``tools/ucmd_aim.py``).
+        Empty with ``qlx_aimStats 0``. Game thread only, so marshal with
+        :func:`minqlxtended.next_frame`."""
+        return minqlxtended.aim_stats(self.id)
+
+    @property
+    def input_stats(self) -> minqlxtended.InputStats:
+        """What this player's commands say about their client, as an ``InputStats``: ``rate`` is
+        the frame rate the client is running at, ``time_ratio`` its clock against the server's,
+        ``fov_max`` the widest field of view it has sent, ``stalls`` how often the server heard
+        nothing from it for a quarter of a second. The ``input_anomaly`` event reports
+        the moment one of them passes its limit. Game thread only, so marshal with
+        :func:`minqlxtended.next_frame`."""
+        return minqlxtended.input_stats(self.id)
 
     @property
     def stream_status(self) -> minqlxtended.StreamSlot | None:
@@ -869,6 +922,118 @@ class Player:
             self.slay_with_mod(Mod.SUICIDE)
         elif not cur and value is True:
             minqlxtended.player_spawn(self.id)
+
+    @property
+    def speed_factor(self) -> float:
+        """A multiplier on how fast the player moves, 1.0 being stock. It is applied on top
+        of ``g_speed``, haste and everything else the game works in, and the player's own
+        client predicts with it, so nothing stutters. It lasts until they disconnect or
+        the map changes, and does nothing while they are dead or spectating.
+
+        :raises: ValueError
+        """
+        return minqlxtended.speed_factor(self.id)
+
+    @speed_factor.setter
+    def speed_factor(self, factor: float) -> None:
+        minqlxtended.speed_factor(self.id, factor)
+
+    @property
+    def air_control(self) -> bool:
+        """Whether the player can steer in the air, as ``pmove_AirControl`` gives everyone.
+
+        The game decides this at each spawn. Assigning True or False changes it now and
+        again at every later spawn until the player disconnects or the map changes;
+        assigning None leaves it as it is and gives the next spawn back to the game.
+        """
+        return bool(self.gclient.ps.pm_flags & PmoveFlag.AIR_CONTROL)
+
+    @air_control.setter
+    def air_control(self, value: bool | None) -> None:
+        if value is None:
+            minqlxtended.air_control(self.id, -1)
+            return
+
+        ps = self.gclient.ps
+        ps.pm_flags = _set_bit(ps.pm_flags, PmoveFlag.AIR_CONTROL, bool(value))
+        minqlxtended.air_control(self.id, int(bool(value)))
+
+    def reset_inactivity(self) -> None:
+        """Restarts the player's inactivity timer, as moving would. See ``g_inactivity``."""
+        pers = self.gclient.pers
+        pers.inactivity_time = 0
+        pers.inactivity_warning = 0
+
+    @property
+    def spectating(self) -> Player | None:
+        """The player this one is watching, or None when they are flying free or not
+        spectating at all. Players sitting out a round watch as spectators do.
+
+        Assigning is :meth:`spectate` with its defaults::
+            player.spectating = other
+            player.spectating = None
+        """
+        client = self.gclient
+        if client.sess.spectator_state != SpectatorState.FOLLOW:
+            return None
+
+        target = client.sess.spectator_client
+        if target < 0 and client.ps.pm_flags & PmoveFlag.FOLLOW:
+            # follow1 and follow2: the number is negative and the copied state says who.
+            target = client.ps.client_num
+        try:
+            return Player(target) if target >= 0 else None
+        except NonexistentPlayerError:
+            return None
+
+    @spectating.setter
+    def spectating(self, target: Player | None) -> None:
+        self.spectate(target)
+
+    def spectate(self, target: Player | None, force: bool = False) -> None:
+        """Points this spectator at *target*, or lets them fly free with None. The player has
+        to be a spectator or sitting out a round, and *target* someone in play.
+
+        A player sitting out a round is kept to their own team, as the game keeps them,
+        unless *force* is set. No ``spectate_change`` is raised for it.
+
+        :raises: ValueError
+        """
+        if target is None:
+            minqlxtended.set_spectating(self.id, -1)
+            return
+
+        if not force and self.team != "spectator" and target.team != self.team:
+            raise ValueError("A player sitting out a round can only watch their own team. "
+                             "Pass force=True to send them to an enemy anyway.")
+        minqlxtended.set_spectating(self.id, target.id)
+
+    @property
+    def spectate_lock(self) -> Player | None:
+        """The player this spectator is held on, or None. While held, the game can't move
+        them and neither can they. The hold ends by itself when the target leaves, dies out
+        of the round or joins the spectators, and when this player stops spectating.
+
+        Assigning a player points them there first, as :meth:`spectate` with ``force`` does;
+        assigning None lets go and leaves them where they are.
+
+        :raises: ValueError
+        """
+        held = minqlxtended.spectate_lock(self.id)
+        try:
+            return Player(held) if held >= 0 else None
+        except NonexistentPlayerError:
+            return None
+
+    @spectate_lock.setter
+    def spectate_lock(self, target: Player | None) -> None:
+        minqlxtended.spectate_lock(self.id, -1 if target is None else target.id)
+
+    @property
+    def is_chatting(self) -> bool:
+        """Whether the player has the chat prompt, the console or the menu open. This is the
+        flag that draws the talk balloon over their head."""
+        return bool(self.gclient.ps.e_flags & EntityEffect.TALK)
 
     @property
     def is_frozen(self) -> bool:
