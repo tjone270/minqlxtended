@@ -502,7 +502,12 @@ static void writer_input_open(demo_client_t* d, const unsigned char* header) {
         stem -= 6;
     }
     // Protocol 91 in the extension, as the demo has it.
-    snprintf(d->ipath, sizeof(d->ipath), "%.*s.ucmd_91", (int)stem, d->path);
+    static const char ext[] = ".ucmd_91";
+    if (stem > sizeof(d->ipath) - sizeof(ext)) {
+        stem = sizeof(d->ipath) - sizeof(ext);
+    }
+    memcpy(d->ipath, d->path, stem);
+    memcpy(d->ipath + stem, ext, sizeof(ext));
 
     char part[sizeof(d->ipath) + 8];
     demo_part_name(part, sizeof(part), d->ipath);
