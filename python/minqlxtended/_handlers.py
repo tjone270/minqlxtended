@@ -24,9 +24,9 @@ import collections
 import contextlib
 import sched
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
-from ._enums import MeansOfDeath, Objective, SayMode, Team, Weapon
+from ._enums import FlagStatus, MeansOfDeath, Objective, SayMode, Team, Weapon
 
 # Cache maintenance, imported by name. Not part of the public surface, and this module is
 # their only caller.
@@ -69,7 +69,7 @@ def handle_console_command(cmd):
     ``add_console_command()`` names arrive with the name still in front, since
     :meth:`CommandInvoker.handle_input` matches on the first word. ``pycmd`` arrives without
     one: ``pycmd !balance`` reaches here as ``!balance``. See PyCommand and PyPrefixCommand
-    in ``quake_common.h``.
+    in ``src/server/commands.c``.
 
     """
     try:
@@ -160,7 +160,7 @@ _next_frame_dropped = 0
 def _queue_next_frame(func, args, kwargs):
     """Queue one task for the next frame, counting what a full deque throws away.
 
-    The bounded deque discards from the far end, and handle_frame reports the count. The
+    The bounded deque throws away from the far end, and handle_frame reports the count. The
     counter takes no lock, so a concurrent producer can lose an increment and undercount.
 
     """
@@ -411,7 +411,7 @@ def handle_player_death(victim_id, killer_id, mod):
 
     :param victim_id: The client that died.
     :type victim_id: int
-    :param killer_id: The client responsible, or -1 when nobody was.
+    :param killer_id: The client responsible, or -1 when no one was.
     :type killer_id: int
     :param mod: Raw means of death; see :meth:`minqlxtended.MeansOfDeath.from_index`.
     :type mod: int
@@ -765,7 +765,7 @@ def handle_player_damage(target_id, attacker_id, damage, dflags, mod):
 
     :param target_id: The client that was damaged.
     :type target_id: int
-    :param attacker_id: The client responsible, or -1 when nobody was.
+    :param attacker_id: The client responsible, or -1 when no one was.
     :type attacker_id: int
     :param damage: How much damage was applied.
     :type damage: int
@@ -834,7 +834,7 @@ def handle_round_end(round_number, winning_team, time):
     try:
         winner = _named(Team.from_index, winning_team, Team.FREE)
         if winner == Team.FREE:
-            # Neither team scored, so nobody took the round.
+            # Neither team scored, so no one took the round.
             winner = None
 
         return minqlxtended.EVENT_DISPATCHERS["round_end"].dispatch(round_number, winner, time)
@@ -949,6 +949,157 @@ def handle_item_touch(client_id, entity_id):
         minqlxtended.log_exception()
         return True
 
+def _gated(event, build):
+    """The body every gated handler below shares: dispatch *event* with the arguments
+    ``build()`` returns, unless the last hook has gone since the engine made the call."""
+    try:
+        dispatcher = minqlxtended.EVENT_DISPATCHERS[event]
+        if not dispatcher._handler_chain:
+            return True
+
+        return dispatcher.dispatch(*build())
+    except:
+        minqlxtended.log_exception()
+        return True
+
+def _player_or_none(client_id):
+    """The player in a slot, or None for -1 and for a slot that has just emptied."""
+    if client_id < 0:
+        return None
+    try:
+        return minqlxtended.Player(client_id)
+    except minqlxtended.NonexistentPlayerError:
+        return None
+
+class UserCommand(NamedTuple):
+    """One movement command from a client, as the ``player_think`` event carries it."""
+    #: The client's clock when it built the command, in server milliseconds.
+    server_time: int
+    #: Pitch, yaw and roll as the raw 16-bit shorts. Multiply by ``360 / 65536`` for degrees,
+    #: and add the player's ``delta_angles`` for the view they produce.
+    angles: tuple[int, int, int]
+    #: A bitfield of the ``BUTTON_*`` keys held.
+    buttons: int
+    #: The weapon the client has selected, as a :class:`minqlxtended.Weapon` number.
+    weapon: int
+    #: -127 to 127, backwards to forwards.
+    forward: int
+    #: -127 to 127, left to right.
+    right: int
+    #: -127 to 127, crouch to jump.
+    up: int
+
+def handle_damage_applied(target_id, attacker_id, health_lost, armor_lost, dflags, mod):
+    """Called from the G_Damage hook when a hit took health or armor off a player. Gated."""
+    return _gated("damage_applied", lambda: (
+        minqlxtended.Player(target_id), _player_or_none(attacker_id), health_lost, armor_lost, dflags,
+        _named(MeansOfDeath.from_index, mod, MeansOfDeath.UNKNOWN)))
+
+def handle_player_think(client_id, server_time, pitch, yaw, roll, buttons, weapon, forward, right, up):
+    """Called after every command the game runs for a player. Gated."""
+    return _gated("player_think", lambda: (
+        minqlxtended.Player(client_id),
+        UserCommand(server_time, (pitch, yaw, roll), buttons, weapon, forward, right, up)))
+
+def handle_inactivity_warning(client_id, seconds):
+    """Called before the game warns an idle player. Returning False restarts their timer.
+    Gated."""
+    return _gated("inactivity_warning", lambda: (minqlxtended.Player(client_id), seconds))
+
+def handle_inactivity_kick(client_id):
+    """Called before the game removes an idle player. Returning False restarts their timer.
+    Gated."""
+    return _gated("inactivity_kick", lambda: (minqlxtended.Player(client_id),))
+
+def handle_spectate_change(client_id, previous_id, target_id):
+    """Called when who a player is watching changes; either id is -1 for no one. Returning
+    False puts them back where the engine still can. Gated."""
+    return _gated("spectate_change", lambda: (
+        minqlxtended.Player(client_id), _player_or_none(previous_id), _player_or_none(target_id)))
+
+def handle_player_items_toss(client_id):
+    """Called before a player drops their weapon and powerups. Returning False keeps
+    everything but a flag. Gated."""
+    return _gated("player_items_toss", lambda: (minqlxtended.Player(client_id),))
+
+def handle_medal(client_id, medal, total):
+    """Called when the game awards a medal. Gated."""
+    return _gated("medal", lambda: (minqlxtended.Player(client_id), medal, total))
+
+def handle_flag_status(team, status, client_id):
+    """Called when a flag is taken, dropped or returned; client_id is -1 when no one did it.
+    Gated."""
+    return _gated("flag_status", lambda: (
+        _named(Team.from_index, team, Team.FREE), _named(FlagStatus, status, FlagStatus.ATBASE),
+        _player_or_none(client_id)))
+
+def handle_race_start(client_id):
+    """Called before a race run starts. Returning False keeps it from starting. Gated."""
+    return _gated("race_start", lambda: (minqlxtended.Player(client_id),))
+
+def handle_race_checkpoint(client_id, index, time, best):
+    """Called when a run reaches a checkpoint; best is 0 when there is no earlier run. Gated."""
+    return _gated("race_checkpoint", lambda: (
+        minqlxtended.Player(client_id), index, time, time - best if best else None))
+
+def handle_race_finish(client_id, time):
+    """Called when a run crosses the finish. Gated."""
+    return _gated("race_finish", lambda: (minqlxtended.Player(client_id), time))
+
+def handle_race_abort(client_id):
+    """Called when a respawn ends a run. Gated."""
+    return _gated("race_abort", lambda: (minqlxtended.Player(client_id),))
+
+def handle_input_anomaly(client_id, kind, value, limit):
+    """Called when a client's commands go over one of the qlx_maxClient* limits. Gated."""
+    return _gated("input_anomaly", lambda: (minqlxtended.Player(client_id), kind, value, limit))
+
+def handle_game_pause(caller_id, seconds):
+    """Called when the match pauses; caller_id is -1 when the server paused it. Gated."""
+    return _gated("game_pause", lambda: (_player_or_none(caller_id), seconds))
+
+def handle_game_unpause():
+    """Called when a paused match resumes. Gated."""
+    return _gated("game_unpause", lambda: ())
+
+def handle_player_ready(client_id, ready):
+    """Called when a player readies up or takes it back during warmup. Gated."""
+    return _gated("player_ready", lambda: (minqlxtended.Player(client_id), bool(ready)))
+
+def handle_overtime(seconds):
+    """Called when the game adds overtime to a tied match. Gated."""
+    return _gated("overtime", lambda: (seconds,))
+
+def handle_respawn_delay(seconds):
+    """Called when the respawn delay grows after the time limit. Gated."""
+    return _gated("respawn_delay", lambda: (seconds,))
+
+def handle_team_lock(team, locked):
+    """Called when red or blue is locked or unlocked. Gated."""
+    return _gated("team_lock", lambda: (_named(Team.from_index, team, Team.FREE), bool(locked)))
+
+def handle_workshop_downloaded(item_id, result):
+    """Called when Steam reports a workshop download as done. Gated."""
+    return _gated("workshop_downloaded", lambda: (int(item_id), result == 1, int(result)))
+
+def handle_frame_overrun(late, count):
+    """Called at most once a second while server frames are starting late. Gated."""
+    return _gated("frame_overrun", lambda: (late, count))
+
+def handle_map_entities(entities):
+    """Called before the game spawns the map's entities. Gated. Returns the list the game
+    should spawn from, or None to leave the map as it is."""
+    try:
+        dispatcher = minqlxtended.EVENT_DISPATCHERS["map_entities"]
+        if not dispatcher._handler_chain:
+            return None
+
+        result = dispatcher.dispatch(entities)
+        return result if isinstance(result, list) else entities
+    except:
+        minqlxtended.log_exception()
+        return None
+
 def handle_demo_finished(client_id, path, size, discarded, failed):
     """Called once the demo writer has closed a segment.
 
@@ -986,6 +1137,31 @@ def handle_demo_flushed(client_id, path, size, failed):
     """
     try:
         return minqlxtended.EVENT_DISPATCHERS["demo_flushed"].dispatch(client_id, path, size, failed)
+    except:
+        minqlxtended.log_exception()
+        return True
+
+def handle_demo_input_finished(client_id, demo_path, path, size, dropped, failed):
+    """Called straight after ``demo_finished`` when the segment had a ``.ucmd_91`` input file.
+    The Input Recording wiki page has the format.
+
+    :param client_id: The client slot the demo was recorded from.
+    :type client_id: int
+    :param demo_path: The segment's path, as ``demo_finished`` had it.
+    :type demo_path: str
+    :param path: Where the input file ended up on disk.
+    :type path: str
+    :param size: Size of the input file in bytes.
+    :type size: int
+    :param dropped: Commands that never reached the file because the writer fell behind.
+    :type dropped: int
+    :param failed: True if the writer hit an error, leaving an incomplete ``.part``.
+    :type failed: bool
+
+    """
+    try:
+        return minqlxtended.EVENT_DISPATCHERS["demo_input_finished"].dispatch(client_id, demo_path, path, size,
+                                                                              dropped, failed)
     except:
         minqlxtended.log_exception()
         return True
@@ -1096,6 +1272,7 @@ def register_handlers():
 
     minqlxtended.register_handler("demo_finished", handle_demo_finished)
     minqlxtended.register_handler("demo_flushed", handle_demo_flushed)
+    minqlxtended.register_handler("demo_input_finished", handle_demo_input_finished)
     minqlxtended.register_handler("demo_stream", handle_demo_stream)
 
     minqlxtended.register_handler("player_death", handle_player_death)
@@ -1115,6 +1292,6 @@ def register_handlers():
     minqlxtended.register_handler("team_switch_attempt", handle_team_switch_attempt)
     minqlxtended.register_handler("userinfo", handle_userinfo)
 
-    # `damage`, `weapon_fired`, `cvar_changed` and `item_touch` are missing from this list
-    # because they're gated; their dispatchers arm the slot only while the event has hooks. See
-    # EventDispatcher.gated_handler.
+    # The gated events are missing from this list: `damage`, `weapon_fired`, `cvar_changed`,
+    # `item_touch` and everything handled through _gated(). Their dispatchers arm the slot only
+    # while the event has hooks. See EventDispatcher.gated_handler.

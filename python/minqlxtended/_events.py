@@ -93,7 +93,8 @@ class EventDispatcher:
     """
     name: str = ""
     no_debug = ("frame", "set_configstring", "stats", "server_command", "death", "kill", "command",
-                "console_print", "damage", "weapon_fired", "cvar_changed", "item_touch")
+                "console_print", "damage", "weapon_fired", "cvar_changed", "item_touch",
+                "damage_applied", "player_think")
     need_zmq_stats_enabled = False
 
     gated_handler: str | None = None
@@ -422,7 +423,8 @@ class CommandDispatcher(EventDispatcher):
     """Event that goes off when a command is executed. This can be used
     to for instance keep a log of all the commands admins have used.
 
-    ``caller`` is the player who ran it, or None from the console. ``command`` is the
+    ``caller`` is the player who ran it. From the server console it's a
+    :class:`minqlxtended.RconDummyPlayer`, whose ``steam_id`` is the owner's. ``command`` is the
     :class:`minqlxtended.Command` object that matched. ``args`` is the raw line as typed,
     prefix and command name included; the vote events use the same parameter name for the
     argument tail with the name stripped.
@@ -804,7 +806,7 @@ class KillDispatcher(EventDispatcher):
 
 class DeathDispatcher(EventDispatcher):
     """Event that goes off when someone dies, however it happened. ``killer`` is None when
-    nobody was responsible (lava, a trigger_hurt, falling) and is the victim themselves on
+    no one was responsible (lava, a trigger_hurt, falling) and is the victim themselves on
     a suicide.
     """
     name = "death"
@@ -984,6 +986,368 @@ class ItemTouchDispatcher(EventDispatcher):
         return super().dispatch(player, entity)
 
 
+class DamageAppliedDispatcher(EventDispatcher):
+    """Event that goes off when a hit takes health or armor off a player, with how much of
+    each. ``damage`` reports what the hit was worth going in; this is what was left of it
+    after armor, powerups, team protection and the gametype had their say. A hit that took
+    nothing raises nothing.
+
+    ``health_lost`` runs past the health the player had when the hit killed them, and either
+    figure is negative for a hit that gave some back. ``attacker``, ``dflags`` and ``mod``
+    are as ``damage`` has them. Can't be cancelled. **Gated**, and as busy as ``damage``.
+
+    """
+    name = "damage_applied"
+    gated_handler = "damage_applied"
+    gated_dispatch_fn = "handle_damage_applied"
+
+    @override
+    def dispatch(self, target, attacker, health_lost, armor_lost, dflags, mod):
+        return super().dispatch(target, attacker, health_lost, armor_lost, dflags, mod)
+
+
+class PlayerThinkDispatcher(EventDispatcher):
+    """Event that goes off for every movement command the server runs for a player, after
+    the game has run it. ``cmd`` is a :class:`minqlxtended.UserCommand`.
+
+    A client sends one of these per rendered frame, up to 125 a second each, and bots send
+    theirs too. **Gated**, and the busiest event there is: a handler that does more than
+    read a field or two will cost the server frames. Can't be cancelled.
+
+    """
+    name = "player_think"
+    gated_handler = "player_think"
+    gated_dispatch_fn = "handle_player_think"
+
+    @override
+    def dispatch(self, player, cmd):
+        return super().dispatch(player, cmd)
+
+
+class InactivityWarningDispatcher(EventDispatcher):
+    """Event that goes off when the game is about to warn a player that they will be removed
+    for inactivity in ``seconds`` seconds (``g_inactivityWarning``).
+
+    Returning :attr:`~minqlxtended.Return.STOP_EVENT` or
+    :attr:`~minqlxtended.Return.STOP_ALL` keeps the warning back and restarts the player's
+    timer from zero. **Gated**.
+
+    """
+    name = "inactivity_warning"
+    gated_handler = "inactivity_warning"
+    gated_dispatch_fn = "handle_inactivity_warning"
+
+    @override
+    def dispatch(self, player, seconds):
+        return super().dispatch(player, seconds)
+
+
+class InactivityKickDispatcher(EventDispatcher):
+    """Event that goes off when a player has been idle for ``g_inactivity`` seconds and the
+    game is about to act on it: a move to the spectators, or a drop from the server with
+    ``g_dropInactive`` set.
+
+    Returning :attr:`~minqlxtended.Return.STOP_EVENT` or
+    :attr:`~minqlxtended.Return.STOP_ALL` stops that and restarts the player's timer from
+    zero. **Gated**.
+
+    """
+    name = "inactivity_kick"
+    gated_handler = "inactivity_kick"
+    gated_dispatch_fn = "handle_inactivity_kick"
+
+    @override
+    def dispatch(self, player):
+        return super().dispatch(player)
+
+
+class SpectateChangeDispatcher(EventDispatcher):
+    """Event that goes off when who a player is watching changes. ``previous`` and
+    ``target`` are each a :class:`minqlxtended.Player`, or None for watching no one: free
+    flight, or no longer spectating at all.
+
+    Returning :attr:`~minqlxtended.Return.STOP_EVENT` or
+    :attr:`~minqlxtended.Return.STOP_ALL` puts the player back on ``previous`` when the
+    change came from their own input (the attack and use buttons, ``follow`` and its
+    relatives) and ``previous`` can still be followed. A change the game made for them is
+    reported after the fact and stands: the followed player leaving or dying out of a
+    round, a team change. Use :meth:`minqlxtended.Player.spectate` from the handler to send
+    them somewhere else.
+
+    Changes made through :meth:`~minqlxtended.Player.spectate` and
+    :attr:`~minqlxtended.Player.spectate_lock` raise nothing. **Gated**.
+
+    """
+    name = "spectate_change"
+    gated_handler = "spectate_change"
+    gated_dispatch_fn = "handle_spectate_change"
+
+    @override
+    def dispatch(self, player, previous, target):
+        return super().dispatch(player, previous, target)
+
+
+class PlayerItemsTossDispatcher(EventDispatcher):
+    """Event that goes off when a player is about to drop what they carry: their weapon and
+    powerups on death, and the same when they disconnect.
+
+    Returning :attr:`~minqlxtended.Return.STOP_EVENT` or
+    :attr:`~minqlxtended.Return.STOP_ALL` keeps all of it off the floor, apart from a flag,
+    which always drops. ``player.weapon``, ``player.powerups`` and the rest still read as
+    they were at the moment of death. **Gated**.
+
+    """
+    name = "player_items_toss"
+    gated_handler = "player_items_toss"
+    gated_dispatch_fn = "handle_player_items_toss"
+
+    @override
+    def dispatch(self, player):
+        return super().dispatch(player)
+
+
+class MedalDispatcher(EventDispatcher):
+    """Event that goes off when a player earns a medal. ``medal`` is the name the game
+    publishes in its stats, such as ``"EXCELLENT"``, ``"IMPRESSIVE"`` or ``"HUMILIATION"``,
+    and ``total`` is how many of it the player now has.
+
+    The same moment as the ``PLAYER_MEDAL`` stats event, without needing
+    ``zmq_stats_enable``. Can't be cancelled. **Gated**.
+
+    """
+    name = "medal"
+    gated_handler = "medal"
+    gated_dispatch_fn = "handle_medal"
+
+    @override
+    def dispatch(self, player, medal, total):
+        return super().dispatch(player, medal, total)
+
+
+class FlagStatusDispatcher(EventDispatcher):
+    """Event that goes off when a flag is taken, dropped, or put back on its base.
+
+    ``team`` is whose flag it is, as ``"red"``, ``"blue"`` or ``"free"`` for the neutral
+    flag. ``status`` is a :class:`minqlxtended.FlagStatus`. ``player`` is who did it, or
+    None when no one did: a dropped flag timing out, or a round resetting them.
+
+    The same moment as the ``FLAG_STATUS`` stats event. Can't be cancelled. **Gated**.
+
+    """
+    name = "flag_status"
+    gated_handler = "flag_status"
+    gated_dispatch_fn = "handle_flag_status"
+
+    @override
+    def dispatch(self, team, status, player):
+        return super().dispatch(team, status, player)
+
+
+class RaceStartDispatcher(EventDispatcher):
+    """Event that goes off when a player crosses a race start point and their run is about
+    to begin. Touching it again mid-run starts over, and raises this again; a player
+    standing in the start point does that once a second.
+
+    Returning :attr:`~minqlxtended.Return.STOP_EVENT` or
+    :attr:`~minqlxtended.Return.STOP_ALL` keeps the run from starting. **Gated**.
+
+    """
+    name = "race_start"
+    gated_handler = "race_start"
+    gated_dispatch_fn = "handle_race_start"
+
+    @override
+    def dispatch(self, player):
+        return super().dispatch(player)
+
+
+class RaceCheckpointDispatcher(EventDispatcher):
+    """Event that goes off when a player reaches the next checkpoint of their run.
+
+    ``index`` counts checkpoints from 0. ``time`` is milliseconds since the start, and
+    ``delta`` is that against the same checkpoint of their best run, negative when ahead,
+    or None when they have no finished run to compare with. Can't be cancelled. **Gated**.
+
+    """
+    name = "race_checkpoint"
+    gated_handler = "race_checkpoint"
+    gated_dispatch_fn = "handle_race_checkpoint"
+
+    @override
+    def dispatch(self, player, index, time, delta):
+        return super().dispatch(player, index, time, delta)
+
+
+class RaceFinishDispatcher(EventDispatcher):
+    """Event that goes off when a player crosses the finish. ``time`` is the run in
+    milliseconds, as the game records it. Can't be cancelled. **Gated**."""
+    name = "race_finish"
+    gated_handler = "race_finish"
+    gated_dispatch_fn = "handle_race_finish"
+
+    @override
+    def dispatch(self, player, time):
+        return super().dispatch(player, time)
+
+
+class RaceAbortDispatcher(EventDispatcher):
+    """Event that goes off when a run ends without a finish because its player respawned:
+    a death, a ``kill``, a team change. A player who leaves mid-run raises nothing.
+    Can't be cancelled. **Gated**."""
+    name = "race_abort"
+    gated_handler = "race_abort"
+    gated_dispatch_fn = "handle_race_abort"
+
+    @override
+    def dispatch(self, player):
+        return super().dispatch(player)
+
+
+class InputAnomalyDispatcher(EventDispatcher):
+    """Event that goes off when what a client sends goes over a limit the stock client keeps to.
+
+    ``kind`` says which:
+
+    * ``"fps"``: more commands a second than ``qlx_maxClientFps`` allows, three seconds
+      running. A client sends one command per frame it draws, so ``value`` is its frame rate.
+    * ``"time"``: the client's clock gaining on the server's by more than
+      ``qlx_maxClientTimeRatio``, three ten-second windows running. ``value`` is the ratio.
+    * ``"fov"``: a field of view above ``qlx_maxClientFov``. ``value`` is the fov sent.
+    * ``"lag"``: more silences of 250 ms or more in a minute than ``qlx_maxClientStalls``
+      allows. ``value`` is the count. The limit is 0, which is off, until you set it: a lag
+      switch and a bad link look the same from here.
+
+    ``limit`` is the cvar's value at the time. The event goes off once, and again only after
+    the player has spent a minute back under the limit. Nothing is done to the player; what
+    happens next is the handler's decision. Bots never raise it. For the numbers at any other
+    time see :attr:`minqlxtended.Player.input_stats`. Can't be cancelled. **Gated**."""
+    name = "input_anomaly"
+    gated_handler = "input_anomaly"
+    gated_dispatch_fn = "handle_input_anomaly"
+
+    @override
+    def dispatch(self, player, kind, value, limit):
+        return super().dispatch(player, kind, value, limit)
+
+
+class GamePauseDispatcher(EventDispatcher):
+    """Event that goes off when the match is paused, by ``pause`` or by a ``timeout``.
+
+    ``player`` is who called it, or None when the server did. ``duration`` is the length of a
+    timeout in seconds, and 0 for a pause that lasts until someone ends it.
+
+    A map change or ``map_restart`` ends a pause without ``game_unpause`` going off.
+    :attr:`minqlxtended.Game.paused` has the state at any time. Can't be cancelled. **Gated**."""
+    name = "game_pause"
+    gated_handler = "game_pause"
+    gated_dispatch_fn = "handle_game_pause"
+
+    @override
+    def dispatch(self, player, duration):
+        return super().dispatch(player, duration)
+
+
+class GameUnpauseDispatcher(EventDispatcher):
+    """Event that goes off when a paused match starts moving again: a timeout running out,
+    or five seconds after a "timein". Can't be cancelled. **Gated**."""
+    name = "game_unpause"
+    gated_handler = "game_unpause"
+    gated_dispatch_fn = "handle_game_unpause"
+
+    @override
+    def dispatch(self):
+        return super().dispatch()
+
+
+class PlayerReadyDispatcher(EventDispatcher):
+    """Event that goes off during warmup when a player on a team readies up or takes it back.
+    ``ready`` is the new state. ``readyup``, ``allready`` and the duel ready delay all raise it,
+    once per player whose state changed. The match starting raises nothing. Can't be cancelled.
+    **Gated**."""
+    name = "player_ready"
+    gated_handler = "player_ready"
+    gated_dispatch_fn = "handle_player_ready"
+
+    @override
+    def dispatch(self, player, ready):
+        return super().dispatch(player, ready)
+
+
+class OvertimeDispatcher(EventDispatcher):
+    """Event that goes off when the clock runs out on a tied match and the game adds
+    ``g_overtime`` seconds. ``length`` is how many it added. It goes off again for each further
+    overtime. Can't be cancelled. **Gated**."""
+    name = "overtime"
+    gated_handler = "overtime"
+    gated_dispatch_fn = "handle_overtime"
+
+    @override
+    def dispatch(self, length):
+        return super().dispatch(length)
+
+
+class RespawnDelayDispatcher(EventDispatcher):
+    """Event that goes off when the respawn delay grows. With ``g_suddenDeathRespawn`` set the
+    game lengthens it step by step once the time limit has passed, which is the nearest thing
+    Quake Live has to sudden death. ``seconds`` is the new delay. Can't be cancelled.
+    **Gated**."""
+    name = "respawn_delay"
+    gated_handler = "respawn_delay"
+    gated_dispatch_fn = "handle_respawn_delay"
+
+    @override
+    def dispatch(self, seconds):
+        return super().dispatch(seconds)
+
+
+class TeamLockDispatcher(EventDispatcher):
+    """Event that goes off when red or blue is locked or unlocked, whoever did it: the
+    ``lock`` and ``unlock`` commands, :meth:`Game.lock`, a vote, or the game unlocking the teams
+    itself. ``team`` is ``"red"`` or ``"blue"`` and ``locked`` is the new state. Locking both
+    at once raises it twice. Can't be cancelled. **Gated**."""
+    name = "team_lock"
+    gated_handler = "team_lock"
+    gated_dispatch_fn = "handle_team_lock"
+
+    @override
+    def dispatch(self, team, locked):
+        return super().dispatch(team, locked)
+
+
+class WorkshopDownloadedDispatcher(EventDispatcher):
+    """Event that goes off when Steam reports a workshop download as done, whoever asked for
+    it. ``item_id`` is the workshop id and ``ok`` is False when the download failed.
+    ``result`` is Steam's own result code: 1 for success, 9 for an item that doesn't exist,
+    2 for a general failure, 3 for no connection to Steam, 16 for a timeout.
+
+    The engine restarts its filesystem after a download that worked, so the item is mounted
+    with no map change. Can't be cancelled. **Gated**."""
+    name = "workshop_downloaded"
+    gated_handler = "workshop_downloaded"
+    gated_dispatch_fn = "handle_workshop_downloaded"
+
+    @override
+    def dispatch(self, item_id, ok, result):
+        return super().dispatch(item_id, ok, result)
+
+
+class FrameOverrunDispatcher(EventDispatcher):
+    """Event that goes off while server frames are starting late, at most once a second.
+
+    A frame is late when more than twice its length passed since the one before; at
+    ``sv_fps`` 125 that is 16 ms. ``late`` is the worst of them in milliseconds past its due
+    time, and ``count`` is how many there were in the second. The time is measured from frame
+    to frame, so a slow plugin, a slow disk and a busy host all show up here. Nothing is
+    measured for a map load. Can't be cancelled. **Gated**."""
+    name = "frame_overrun"
+    gated_handler = "frame_overrun"
+    gated_dispatch_fn = "handle_frame_overrun"
+
+    @override
+    def dispatch(self, late, count):
+        return super().dispatch(late, count)
+
+
 class DemoFinishedDispatcher(EventDispatcher):
     """Event that goes off when a server-side demo has been written and closed. Carries a
     client id rather than a :class:`minqlxtended.Player`, since the player may have left."""
@@ -1003,6 +1367,18 @@ class DemoFlushedDispatcher(EventDispatcher):
     @override
     def dispatch(self, client_id, path, size, failed):
         return super().dispatch(client_id, path, size, failed)
+
+
+class DemoInputFinishedDispatcher(EventDispatcher):
+    """Event that goes off for a segment's ``.ucmd_91`` input file (``sv_demoRecord`` 2 and 3, or
+    ``Player.record_demo(ucmd=...)``), straight after that segment's ``demo_finished``. ``demo_path`` is the segment's path as
+    ``demo_finished`` had it, and ``dropped`` counts commands that never reached the file.
+    Never fires for a discarded segment. The Input Recording wiki page has the format."""
+    name = "demo_input_finished"
+
+    @override
+    def dispatch(self, client_id, demo_path, path, size, dropped, failed):
+        return super().dispatch(client_id, demo_path, path, size, dropped, failed)
 
 
 class DemoStreamDispatcher(EventDispatcher):
@@ -1032,6 +1408,7 @@ EVENT_DISPATCHERS.add_dispatcher(KamikazeUseDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(KamikazeExplodeDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(DemoFinishedDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(DemoFlushedDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(DemoInputFinishedDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(DemoStreamDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(StatsDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(VoteCalledDispatcher)
@@ -1057,3 +1434,60 @@ EVENT_DISPATCHERS.add_dispatcher(WeaponFiredDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(UserinfoDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(ItemPickupDispatcher)
 EVENT_DISPATCHERS.add_dispatcher(ItemTouchDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(DamageAppliedDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(PlayerThinkDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(InactivityWarningDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(InactivityKickDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(SpectateChangeDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(PlayerItemsTossDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(MedalDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(FlagStatusDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(RaceStartDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(RaceCheckpointDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(RaceFinishDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(RaceAbortDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(InputAnomalyDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(GamePauseDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(GameUnpauseDispatcher)
+class MapEntitiesDispatcher(EventDispatcher):
+    """Event that goes off each time the game loads, before it spawns anything from the map,
+    with the map's entities for you to change. A map restart loads the game again, so it goes
+    off then too.
+
+    ``entities`` is a list of dicts, one per entity in the map file, keys and values as
+    strings: ``{"classname": "weapon_rocketlauncher", "origin": "64 128 24"}``. Change the
+    list in place or return a new one, and the game spawns from the result. Remove a dict
+    and that entity never exists; append one and it does.
+
+    The first entity must stay the ``worldspawn``. An entity takes at most 64 keys, and its
+    keys and values together at most 4096 characters. A result that breaks one of these is
+    dropped with a warning and the map loads as it is.
+
+    No entity or player exists yet while this runs, so read cvars such as ``mapname`` and
+    ``g_gametype`` and leave the rest alone. Bots follow navigation files built for the
+    original map, so they won't go looking for an item you add. **Gated**."""
+    name = "map_entities"
+    gated_handler = "map_entities"
+    gated_dispatch_fn = "handle_map_entities"
+
+    @override
+    def dispatch(self, entities):
+        return super().dispatch(entities)
+
+    @override
+    def handle_return(self, handler, value):
+        """A list replaces the entities for the handlers after this one and for the game."""
+        if isinstance(value, list):
+            self.args = (value,)
+            self.return_value = value
+        else:
+            return super().handle_return(handler, value)
+
+
+EVENT_DISPATCHERS.add_dispatcher(PlayerReadyDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(OvertimeDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(RespawnDelayDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(TeamLockDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(WorkshopDownloadedDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(FrameOverrunDispatcher)
+EVENT_DISPATCHERS.add_dispatcher(MapEntitiesDispatcher)
