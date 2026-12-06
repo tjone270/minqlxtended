@@ -41,6 +41,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "demos.h"
 #include "engine/protocol.h"
 #include "profile.h"
+#ifndef NOPY
+#include "scoreboard.h"
+#endif
 #include "server/dllmain.h"
 #include "stream.h"
 
@@ -738,6 +741,34 @@ void MultiPov_ServerCommand(int slot, const char* text) {
     mp_queue_command(text);
 }
 
+#ifndef NOPY
+// The duel bar and the scoreboard come from the scores command, which a client gets only when it
+// asks, and the recording never asks. So every MP_SCORES_EVERY_MS, and whenever it follows someone
+// new, it has the game build the followed player's scoreboard for it alone. At intermission the
+// game sends everyone one, and the command tap records that.
+#define MP_SCORES_EVERY_MS 2000
+static int mp_scores_for = -1; // the followed player the last scoreboard was built for
+static int mp_scores_time;     // svs->time of that build
+
+static void mp_take_scores(const char* cmd) {
+    mp_queue_command(cmd);
+}
+
+static void mp_ask_scores(void) {
+    if (mp_followed < 0) {
+        return;
+    }
+    if (mp_scores_for == mp_followed && svs->time - mp_scores_time < MP_SCORES_EVERY_MS &&
+        svs->time >= mp_scores_time) {
+        return;
+    }
+    if (Scoreboard_BuildFor(&g_entities[mp_followed], mp_take_scores)) {
+        mp_scores_for  = mp_followed;
+        mp_scores_time = svs->time;
+    }
+}
+#endif
+
 static void mp_stop(void) {
     mp_recording  = 0;
     mp_prev_valid = 0;
@@ -834,6 +865,9 @@ static void mp_frame(void) {
         return;
     }
     mp_recording = 1;
+#ifndef NOPY
+    mp_ask_scores();
+#endif
 
     demo_playerState_t ps;
     mp_build_ps(&ps, recorder, svs->time);
