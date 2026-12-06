@@ -68,6 +68,27 @@ minqlxtended is configured with cvars, like `qzeroded` itself, so `server.cfg` o
 
 The [Configuration](https://github.com/tjone270/minqlxtended/wiki/Configuration) wiki page lists every cvar: the core and database settings, logging, server-side demo recording and streaming, the reliable command guard and the team scoreboard trim. For plugin cvars see the [plugins repository](https://github.com/tjone270/minqlxtended-plugins).
 
+What's new in v1.1.1
+====================
+- **A world API.** `fire_missile`, `trace`, `damage`, `radius_damage`, `teleport` and `temp_entity` do what the game does, and a thrown `spawn_item` takes a velocity. `model_index`, `sound_index`, `play_sound_at` and `play_sound_on` cover models and sounds.
+- **Scripted entities.** `think`, `touch`, `use`, `pain` and `die` on an `Entity` take a Python function, so a plugin can build a turret, a teleporter gate or a trigger out of anything it spawns.
+- **`map_entities`** hands a plugin the map's entities as a list of dicts before the game spawns them, to add, move or remove items and spawns with no edited map file.
+- **More events.** `damage_applied` (what a hit took off health and armour), `medal`, `flag_status`, `item_touch`, `player_items_toss`, `player_think`, `inactivity_warning`, `inactivity_kick`, `spectate_change`, and for race `race_start`, `race_checkpoint`, `race_finish` and `race_abort`. All are gated. The inactivity pair, `spectate_change`, `item_touch`, `player_items_toss` and `race_start` can be cancelled.
+- **Match and server events.** `game_pause`, `game_unpause`, `player_ready`, `overtime`, `respawn_delay`, `team_lock`, `workshop_downloaded` and `frame_overrun`. All are gated.
+- **`workshop_downloaded` carries Steam's result code**, so a plugin can tell a bad item id from a timeout.
+- **Spectator and movement control.** `Player.spectating` and `Player.spectate()` choose who a spectator watches, and `Player.spectate_lock` holds them there. `Player.speed` and `Player.gravity` hold one player's ground speed and gravity, which the game used to overwrite a frame after you set them, `Player.speed_factor` scales their speed, `Player.air_control` gives or denies air control at every spawn, `Player.is_chatting` reads the chat balloon and `Player.reset_inactivity()` restarts the idle timer.
+- **Input recording.** A server-side demo segment can get a `.ucmd_91` beside it holding each command the server ran for that player, in order, with the packet it came in. `sv_demoRecord 2` turns it on for everyone recorded, and `sv_demoRecord 3` adds what each command did: where it left the player, every shot and trace with the antilag rewind, and every hit, at about three times the size. A plugin can set it per player with `Player.record_demo(ucmd=...)`. `demo_input_finished` fires when one is done, and the [Input Recording](https://github.com/tjone270/minqlxtended/wiki/Input-Recording) wiki page has the format.
+- **Client input limits.** The server counts each client's frame rate, clock and field of view from the commands it sends, and raises `input_anomaly` when one goes past what the stock client can do (`qlx_maxClientFps`, `qlx_maxClientTimeRatio`, `qlx_maxClientFov`). `qlx_input` and `Player.input_stats` show the numbers, and `tools/ucmd_aim.py` reads a `.ucmd_91` for aim review.
+- **Stall and aim counters.** `Player.input_stats` counts stalls, bursts and odd input values, with `qlx_maxClientStalls` as an optional limit, and `Player.aim_stats` keeps the per-shot aim figures of `tools/ucmd_aim.py` live for every player (`qlx_aimStats`).
+- **Frame rates above 40.** `sv_fps` is sent to clients in systeminfo, the antilag history grows to cover `g_lagHaxMs` (`qlx_lagHaxAuto`), and `trigger_hurt` and `target_laser` keep their 40 fps damage rate (`qlx_fpsNormaliseDamage`). `qlx_fps` reports the real rate.
+- **Footsteps above 333 fps.** Players with very short frames, and bots at a high `sv_fps`, make footsteps again (`qlx_footstepFix`).
+- **Scoreboards on full servers.** Blank scoreboards and the mass drop at the end of a match on a full server are fixed. An oversized scoreboard is cut to fit in place, Free For All and Red Rover are trimmed too, and intermission scoreboards are paced by `qlx_scoreboardResendMs`.
+- **The reliable command guard paces configstrings.** A client that is behind on its ring has its configstring updates held and merged, so kicking a server full of bots at once no longer drops the people on it.
+- **A2S_RULES has its own limits.** `qlx_steamQueryRulesRate`, `qlx_steamQueryRulesBurst` and `qlx_steamQueryRulesGlobalRate` apply on top of the general ones, and `qlx_steamQueryDropRules 1` answers none.
+- **Bots are dropped before the engine restarts itself** (idle restart, clock wrap), which stops the server browser listing them twice. `qlx_dropBotsOnRestart 0` turns it off.
+- **Several command prefixes.** `qlx_commandPrefix "!,."` answers to either.
+- **`qlx_version` is in serverinfo**, so a server browser shows which build a server runs.
+
 What's new in v1.1.0
 ====================
 - **Live demo streaming.** The same per-player blocks the recorder writes to `.dm_91` can go to a relay over TCP instead, so a custom client can watch any point of view live without taking a server slot. The reference relay in `tools/` takes any number of servers and files each one's POVs under its Steam account ID. `qlx_stream` reports the link.
@@ -103,8 +124,6 @@ Once you've configured the above CVARs and launched the server, you will quickly
 To confirm minqlxtended recognises you as the owner, try connecting to the server and type `!myperm` in chat.
 If it tells you that you have permission level 0, the `qlx_owner` CVAR has not been set correctly (must use the SteamID64 number beginning with 765). Otherwise you should be good to go. As the owner, you are allowed to type commands directly into the console instead of having to use chat. You can now go ahead and add other admins too with `!setperm`.
 
-[See here for a full command list.](https://github.com/tjone270/minqlxtended/wiki/Command-List)
-
 Working on minqlxtended
 =======================
 Four build targets, each with its own object directory:
@@ -123,10 +142,10 @@ Two tool scripts generate the _minqlxtended.pyi file and the field offsets in en
 
 ```
 python3 tools/gen_stub.py            # python/_minqlxtended.pyi, from the C method table
-python3 tools/gen_field_offsets.py   # src/python/engine_fields.h, from quake_common.h
+python3 tools/gen_field_offsets.py   # src/python/engine_fields.h, from src/engine/
 ```
 
-CI runs both with `--check`. Regenerate after changing the method table, a struct-sequence description, the `PyModule_AddIntMacro` block, or any struct in `quake_common.h`.
+CI runs both with `--check`. Regenerate after changing the method table, a struct-sequence description, the `PyModule_AddIntMacro` block, or any struct in `src/engine/`.
 
 A third script checks facts the tree spells out in two places and compares them: the configstring skip list against the Python cache, the writable structs against their size asserts, and the natives and views against the game-module gate they need.
 
