@@ -1738,18 +1738,30 @@ static PyObject* PyMinqlxtended_AirControl(PyObject* self, PyObject* args) {
 }
 
 /* G_Spawn calls G_Error, ending the map, when every slot from MAX_CLIENTS up is taken. Everything
- * that reaches it asks here first. False with an exception set. */
-static qboolean qlx_entity_headroom(void) {
-    if (level->num_entities < ENTITYNUM_MAX_NORMAL) {
-        return qtrue;
-    }
-    for (int i = MAX_CLIENTS; i < ENTITYNUM_MAX_NORMAL; i++) {
+ * that reaches it asks here first, for as many entities as the call spawns. False with an
+ * exception set. */
+static qboolean qlx_entity_headroom(int wanted) {
+    int room = ENTITYNUM_MAX_NORMAL - level->num_entities;
+    for (int i = MAX_CLIENTS; room < wanted && i < level->num_entities && i < ENTITYNUM_MAX_NORMAL; i++) {
         if (!g_entities[i].inuse) {
-            return qtrue;
+            room++;
         }
+    }
+    if (room >= wanted) {
+        return qtrue;
     }
     PyErr_SetString(qlx_EngineStateError, "the entity array is full; nothing can spawn.");
     return qfalse;
+}
+
+// A means of death the game has a name for. False with an exception set.
+static qboolean qlx_valid_mod(int mod) {
+    if (mod < MOD_UNKNOWN || mod > MOD_RAILGUN_HEADSHOT) {
+        PyErr_Format(PyExc_ValueError, "mod needs to be a number from %d to %d.", MOD_UNKNOWN,
+                     MOD_RAILGUN_HEADSHOT);
+        return qfalse;
+    }
+    return qtrue;
 }
 
 // Three numbers out of any sequence. False with an exception set.
@@ -1845,7 +1857,7 @@ static PyObject* PyMinqlxtended_SpawnItem(PyObject* self, PyObject* args) {
     if (velocity_obj != Py_None && !qlx_parse_vec3(velocity_obj, velocity, "velocity")) {
         return NULL;
     }
-    if (!qlx_entity_headroom()) {
+    if (!qlx_entity_headroom(1)) {
         return NULL;
     }
 
@@ -2151,7 +2163,7 @@ static PyObject* PyMinqlxtended_SpawnEntity(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_entity_headroom()) {
+    if (!qlx_entity_headroom(1)) {
         return NULL;
     }
 
@@ -2230,7 +2242,7 @@ static PyObject* PyMinqlxtended_FireMissile(PyObject* self, PyObject* args) {
     if (!PyArg_ParseTuple(args, "sOO|i:fire_missile", &kind, &origin_obj, &direction_obj, &owner_id)) {
         return NULL;
     }
-    if (!qlx_vm_ready()) {
+    if (!qlx_vm_ready() || !qlx_on_game_thread("fire_missile")) {
         return NULL;
     }
 
@@ -2285,7 +2297,7 @@ static PyObject* PyMinqlxtended_FireMissile(PyObject* self, PyObject* args) {
         PyErr_SetString(PyExc_ValueError, "a prox mine needs a player as its owner.");
         return NULL;
     }
-    if (!qlx_entity_headroom()) {
+    if (!qlx_entity_headroom(1)) {
         return NULL;
     }
 
@@ -2319,7 +2331,7 @@ static PyObject* PyMinqlxtended_TempEntity(PyObject* self, PyObject* args) {
     if (!PyArg_ParseTuple(args, "iO|i:temp_entity", &event, &origin_obj, &event_parm)) {
         return NULL;
     }
-    if (!qlx_vm_ready()) {
+    if (!qlx_vm_ready() || !qlx_on_game_thread("temp_entity")) {
         return NULL;
     }
     if (G_TempEntity == NULL) {
@@ -2333,7 +2345,7 @@ static PyObject* PyMinqlxtended_TempEntity(PyObject* self, PyObject* args) {
     }
 
     vec3_t origin;
-    if (!qlx_parse_vec3(origin_obj, origin, "origin") || !qlx_entity_headroom()) {
+    if (!qlx_parse_vec3(origin_obj, origin, "origin") || !qlx_entity_headroom(1)) {
         return NULL;
     }
 
@@ -2352,7 +2364,7 @@ static PyObject* PyMinqlxtended_Trace(PyObject* self, PyObject* args) {
     if (!PyArg_ParseTuple(args, "OO|OOii:trace", &start_obj, &end_obj, &mins_obj, &maxs_obj, &skip, &mask)) {
         return NULL;
     }
-    if (!qlx_vm_ready()) {
+    if (!qlx_vm_ready() || !qlx_on_game_thread("trace")) {
         return NULL;
     }
 
@@ -2406,7 +2418,7 @@ static PyObject* PyMinqlxtended_Damage(PyObject* self, PyObject* args) {
                           &direction_obj, &point_obj, &dflags, &mod)) {
         return NULL;
     }
-    if (!qlx_vm_ready()) {
+    if (!qlx_vm_ready() || !qlx_on_game_thread("damage") || !qlx_valid_mod(mod)) {
         return NULL;
     }
 
@@ -2446,7 +2458,7 @@ static PyObject* PyMinqlxtended_RadiusDamage(PyObject* self, PyObject* args) {
                           &ignore_id, &mod)) {
         return NULL;
     }
-    if (!qlx_vm_ready()) {
+    if (!qlx_vm_ready() || !qlx_on_game_thread("radius_damage") || !qlx_valid_mod(mod)) {
         return NULL;
     }
     if (radius < 1) {
@@ -2516,8 +2528,16 @@ static PyObject* PyMinqlxtended_Teleport(PyObject* self, PyObject* args) {
         return NULL;
     }
 
+    if (!qlx_vm_ready() || !qlx_on_game_thread("teleport")) {
+        return NULL;
+    }
+
     gentity_t* ent = qlx_live_client(client_id);
     if (!ent) {
+        return NULL;
+    }
+    if (!ent->inuse || ent->client->pers.connected != CON_CONNECTED) {
+        PyErr_Format(PyExc_ValueError, "client %d is not in the game.", client_id);
         return NULL;
     }
     if (TeleportPlayer == NULL) {
@@ -2530,7 +2550,7 @@ static PyObject* PyMinqlxtended_Teleport(PyObject* self, PyObject* args) {
         return NULL;
     }
     // Two effect entities, one at each end.
-    if (!qlx_entity_headroom()) {
+    if (!qlx_entity_headroom(2)) {
         return NULL;
     }
 

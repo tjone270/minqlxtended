@@ -1105,6 +1105,13 @@ static int qlx_teamlock_write(Py_ssize_t index, int value, const char* name) {
         return tuple;                                                            \
     }
 
+// G_RunThink ends the map with a G_Error when nextthink comes due and think is NULL.
+static void qlx_callback_cleared(gentity_t* ent, const char* name) {
+    if (!strcmp(name, "think")) {
+        ent->nextthink = 0;
+    }
+}
+
 /*
  * A callback member, through a void* alias. It reads as the raw address, or as the Python
  * function when one was assigned. Assigning a function stores it in scripted.c and puts that
@@ -1140,9 +1147,16 @@ static int qlx_teamlock_write(Py_ssize_t index, int value, const char* name) {
         if (value == Py_None) {                                                          \
             Scripted_Forget(entity, #NAME);                                              \
             *(void**)&p->FIELD = NULL;                                                   \
+            qlx_callback_cleared(p, #NAME);                                              \
             return 0;                                                                    \
         }                                                                                \
         if (PyCallable_Check(value)) {                                                   \
+            if (!p->inuse) {                                                             \
+                PyErr_Format(PyExc_ValueError,                                           \
+                             "entity %d is not in use, so '%s' cannot be a function.",   \
+                             entity, #NAME);                                             \
+                return -1;                                                               \
+            }                                                                            \
             void* stub = Scripted_Assign(entity, #NAME, value);                          \
             if (!stub) {                                                                 \
                 PyErr_Format(PyExc_TypeError,                                            \
@@ -1160,6 +1174,9 @@ static int qlx_teamlock_write(Py_ssize_t index, int value, const char* name) {
         }                                                                                \
         Scripted_Forget(entity, #NAME);                                                  \
         *(void**)&p->FIELD = fn;                                                         \
+        if (!fn) {                                                                       \
+            qlx_callback_cleared(p, #NAME);                                              \
+        }                                                                                \
         return 0;                                                                        \
     }
 

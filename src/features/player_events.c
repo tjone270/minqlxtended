@@ -383,7 +383,7 @@ float PlayerEvents_SpeedFactor(int client_num) {
 }
 
 const char* PlayerEvents_HoldMove(int client_num, int which, int value) {
-    if (client_num < 0 || client_num >= MAX_CLIENTS) {
+    if (client_num < 0 || client_num >= MAX_CLIENTS || (value != MOVE_FREE && !ConnectedClient(client_num))) {
         return "That player is not connected.";
     }
     if (which == MOVE_SPEED && value != MOVE_FREE && (value < 0 || value > 10000)) {
