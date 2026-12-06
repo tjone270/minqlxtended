@@ -142,14 +142,14 @@ class Command:
 
         Not on the dispatch path; handle_input matches through the name index instead.
         """
-        if self.prefix:
-            if prefix is None:
-                prefix = minqlxtended.get_cvar("qlx_commandPrefix") or ""
-            if not name.startswith(prefix):
-                return False
-            name = name[len(prefix):]
+        name = name.lower()
+        if not self.prefix:
+            return name in self.names
 
-        return name.lower() in self.names
+        if prefix is None:
+            prefix = minqlxtended.get_cvar("qlx_commandPrefix") or ""
+        return any(name.startswith(p) and name[len(p):] in self.names
+                   for p in command_prefixes(prefix))
 
     def is_eligible_channel(self, channel: Any) -> bool:
         """Whether this command should execute in *channel*. Exclude takes precedence."""
@@ -206,6 +206,24 @@ class Command:
         else:
             return player_perm >= perm
 
+_prefixes_cache: tuple[str, tuple[str, ...]] = ("", ("",))
+
+def command_prefixes(raw: str) -> tuple[str, ...]:
+    """The prefixes in a ``qlx_commandPrefix`` value, lowercased, longest first.
+
+    The value is a comma-separated list, so ``!,.`` answers to both ``!help`` and ``.help``.
+    A value with nothing between its commas is one prefix as written.
+    """
+    global _prefixes_cache
+    if raw == _prefixes_cache[0]:
+        return _prefixes_cache[1]
+
+    parts = {part.strip().lower() for part in raw.split(",")}
+    parts.discard("")
+    prefixes = tuple(sorted(parts, key=lambda p: (-len(p), p))) or (raw.lower(),)
+    _prefixes_cache = (raw, prefixes)
+    return prefixes
+
 class CommandInvoker:
     """Holds every registered command and runs the eligible ones on each line of input."""
     def __init__(self):
@@ -248,23 +266,35 @@ class CommandInvoker:
             else:
                 del index[name]
 
-    def _eligible_by_name(self, name, prefix):
+    def _eligible_by_name(self, name, prefixes):
         """The commands registered under the name a player typed, in dispatch order.
 
-        *name* must already be lowercased; command names are stored that way.
+        *name* must already be lowercased; command names are stored that way. *prefixes*
+        is what :func:`command_prefixes` returned.
         """
         raw = self._index_raw.get(name)
-        stripped = None
+        stripped = ()
+        merged = False
 
-        if prefix is not None and name.startswith(prefix):
-            stripped = self._index_prefixed.get(name[len(prefix):])
+        for prefix in prefixes:
+            if not name.startswith(prefix):
+                continue
+            found = self._index_prefixed.get(name[len(prefix):])
+            if not found:
+                continue
+            if stripped:
+                # With "!" and "!!" both set, one command can match under each.
+                stripped += tuple(item for item in found if item not in stripped)
+                merged = True
+            else:
+                stripped = found
 
         if not stripped:
             return raw or ()
-        if not raw:
+        if not raw and not merged:
             return stripped
 
-        return sorted(stripped + raw, key=lambda item: (item[0], item[1]))
+        return sorted(stripped + (raw or ()), key=lambda item: (item[0], item[1]))
 
     def add_command(self, command: Command, priority: int) -> None:
         if priority not in Priority:
@@ -324,10 +354,9 @@ class CommandInvoker:
         is_client_cmd = channel == "client_command"
         pass_through = True
         prefix = minqlxtended.get_cvar("qlx_commandPrefix")
-        if prefix is not None:
-            prefix = prefix.lower()
+        prefixes = command_prefixes(prefix) if prefix is not None else ()
 
-        for _, _, cmd in self._eligible_by_name(name, prefix):
+        for _, _, cmd in self._eligible_by_name(name, prefixes):
             # A raising handler, or an eligibility check that raises with the database down,
             # is this command's failure alone. The rest of the line still runs.
             try:
