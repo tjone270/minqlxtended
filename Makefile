@@ -16,23 +16,25 @@ BUILDDIR = build
 CC = gcc
 CFLAGS += -shared -std=gnu11 -pthread -Isrc
 CFLAGS += $(EXTRA_CFLAGS)
-LDFLAGS_NOPY += -ldl -Wl,--no-undefined
-LDFLAGS += -ldl -Wl,--no-undefined $(shell $(PYTHON_CONFIG) --ldflags --embed | grep lpython)
+LDFLAGS_NOPY += -ldl -lm -Wl,--no-undefined
+LDFLAGS += -ldl -lm -Wl,--no-undefined $(shell $(PYTHON_CONFIG) --ldflags --embed | grep lpython)
 COMMON_SOURCES = src/server/dllmain.c src/server/hooks.c src/server/commands.c \
                  src/server/misc.c src/server/maps_parser.c \
                  src/hook/simple_hook.c src/hook/trampoline.c src/hook/patches.c \
                  src/hook/protect.c \
-                 src/features/demos.c src/features/demo_name.c src/features/profile.c \
-                 src/features/rcon_send.c src/features/steam_query_limit.c src/features/stream.c
+                 src/features/aim_watch.c src/features/demos.c src/features/demo_name.c src/features/footsteps.c src/features/fps.c src/features/input_watch.c src/features/profile.c \
+                 src/features/rcon_send.c src/features/signals.c src/features/steam_query_limit.c \
+                 src/features/stream.c
 
 SOURCES_NOPY += $(COMMON_SOURCES)
 SOURCES += $(COMMON_SOURCES) \
            src/features/reliable.c src/features/scoreboard.c src/features/game_events.c \
+           src/features/player_events.c src/features/scripted.c \
+           src/features/map_entities.c \
            src/features/console_command.c \
            src/python/python_embed.c src/python/python_dispatchers.c src/python/python_objects.c
-# democut, our .dm_91 reader and cutter, for the demo_scan, demo_cut and demo_index natives.
-SOURCES += src/democut/democut.c src/democut/dc_parser.c src/democut/dc_msg_read.c \
-           src/democut/dc_msg_write.c src/democut/dc_fields.c src/democut/dc_huffman.c
+# demo_cut.c, our .dm_91 reader and cutter, for the demo_scan, demo_cut and demo_index natives.
+SOURCES += src/features/demo_cut.c src/engine/msg.c src/engine/huffman.c
 
 # One object directory per target. The four sets of flags differ, and a shared directory
 # would let stale -O0 debug objects link into the release .so.

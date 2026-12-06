@@ -23,7 +23,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "common.h"
 #include "console_command.h"
-#include "engine/quake_common.h"
+#include "server/dllmain.h"
 
 // ====================================================================
 //                     COMMANDS THAT RELOAD QAGAME
@@ -35,8 +35,14 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // SV_SpawnServer, SV_RestartGameProgs and SV_Shutdown. `startRandomMap` reaches one indirectly,
 // handing a `map` command to Cbuf_ExecuteText with EXEC_NOW. `vstr` and `exec` are absent by
 // design: both push their text through Cbuf_InsertText, so it runs from Com_Frame anyway.
-static const char *const reload_names[] = {
-    "map", "devmap", "arena", "map_restart", "startRandomMap", "killserver", "quit",
+static const char* const reload_names[] = {
+    "map",
+    "devmap",
+    "arena",
+    "map_restart",
+    "startRandomMap",
+    "killserver",
+    "quit",
 };
 
 // The engine registers `map` ahead of its aliases, so the handler is known by the time the
@@ -45,12 +51,12 @@ static const char *const reload_names[] = {
 #define RELOAD_HANDLERS_MAX 8
 #define RELOAD_ALIASES_MAX 16
 
-static void *reload_handlers[RELOAD_HANDLERS_MAX];
+static void* reload_handlers[RELOAD_HANDLERS_MAX];
 static int reload_handlers_count;
 static char reload_aliases[RELOAD_ALIASES_MAX][COMMAND_NAME_SIZE];
 static int reload_aliases_count;
 
-static qboolean IsReloadName(const char *name) {
+static qboolean IsReloadName(const char* name) {
     for (size_t i = 0; i < sizeof(reload_names) / sizeof(reload_names[0]); i++) {
         if (!strcasecmp(name, reload_names[i])) {
             return qtrue;
@@ -60,7 +66,7 @@ static qboolean IsReloadName(const char *name) {
     return qfalse;
 }
 
-void ConsoleCommand_NoteRegistration(const char *name, void *function) {
+void ConsoleCommand_NoteRegistration(const char* name, void* function) {
     if (!name || !function || strlen(name) >= COMMAND_NAME_SIZE) {
         return;
     }
@@ -84,7 +90,8 @@ void ConsoleCommand_NoteRegistration(const char *name, void *function) {
         if (reload_aliases_count < RELOAD_ALIASES_MAX) {
             strcpy(reload_aliases[reload_aliases_count++], name);
             DebugPrint("%s shares a handler with a map command, so it goes to the command "
-                       "buffer too\n", name);
+                       "buffer too\n",
+                       name);
         }
         return;
     }
@@ -92,7 +99,7 @@ void ConsoleCommand_NoteRegistration(const char *name, void *function) {
 
 // Cmd_TokenizeString's separator test, verified at qzeroded 0x420840: everything from 0x01 to
 // 0x20 ends a token, and only NUL ends the line.
-static qboolean is_separator(char c) {
+static qboolean IsSeparator(char c) {
     return (unsigned char)(c - 1) < 0x20 ? qtrue : qfalse;
 }
 
@@ -100,10 +107,10 @@ static qboolean is_separator(char c) {
 // from 0x01 to 0x20 is whitespace; a double quote opens a token that runs to the next quote, with
 // the quotes stripped; an unquoted token also ends at a quote, at "//" and at the start of a
 // "/ *" comment. A name this misreads is not in the table above, and runs in place.
-static void CommandName(const char *cmd, char *out, size_t size) {
+static void CommandName(const char* cmd, char* out, size_t size) {
     size_t n = 0;
 
-    while (*cmd && is_separator(*cmd)) {
+    while (*cmd && IsSeparator(*cmd)) {
         cmd++;
     }
 
@@ -113,7 +120,7 @@ static void CommandName(const char *cmd, char *out, size_t size) {
             out[n++] = *cmd++;
         }
     } else {
-        while (*cmd && !is_separator(*cmd) && *cmd != '"' && n + 1 < size) {
+        while (*cmd && !IsSeparator(*cmd) && *cmd != '"' && n + 1 < size) {
             if (*cmd == '/' && (cmd[1] == '/' || cmd[1] == '*')) {
                 break;
             }
@@ -124,7 +131,7 @@ static void CommandName(const char *cmd, char *out, size_t size) {
     out[n] = '\0';
 }
 
-static qboolean ReloadsGameModule(const char *cmd) {
+static qboolean ReloadsGameModule(const char* cmd) {
     char name[COMMAND_NAME_SIZE];
     CommandName(cmd, name, sizeof(name));
 
@@ -167,7 +174,7 @@ static pthread_mutex_t cmdq_lock = PTHREAD_MUTEX_INITIALIZER;
 // Read every frame, so the usual empty case never takes the lock.
 static atomic_uint cmdq_pending;
 
-static void HandToBuffer(const char *cmd, size_t len) {
+static void HandToBuffer(const char* cmd, size_t len) {
     if (!Cbuf_ExecuteText) {
         return;
     }
@@ -180,7 +187,7 @@ static void HandToBuffer(const char *cmd, size_t len) {
     Cbuf_ExecuteText(EXEC_APPEND, text);
 }
 
-static qboolean Enqueue(const char *cmd, size_t len) {
+static qboolean Enqueue(const char* cmd, size_t len) {
     // The lock is really only against the drain, since every producer holds the GIL and so
     // is already serialised against the others.
     pthread_mutex_lock(&cmdq_lock);
@@ -214,7 +221,7 @@ void ConsoleCommand_Drain(void) {
         pthread_mutex_lock(&cmdq_lock);
         qboolean have = (cmdq_tail != cmdq_head);
         if (have) {
-            char *queued = cmdq[cmdq_tail % CMDQ_MAX];
+            char* queued = cmdq[cmdq_tail % CMDQ_MAX];
             len          = strlen(queued);
             memcpy(cmd, queued, len + 1);
             sent += len + 1; // as HandToBuffer will send it, newline included
@@ -245,8 +252,8 @@ void ConsoleCommand_Drain(void) {
 static int exec_depth; // game thread only, as is everything it guards
 
 // The outermost in-place command, copied rather than pointed at. Com_Error longjmps out of
-// Cmd_ExecuteString and abandons the Python frame that owns the argument, so a pointer into it
-// outlives its owner. A depth left standing by the same longjmp only costs the in-place path:
+// Cmd_ExecuteString and abandons the Python frame holding the argument, so a pointer into it
+// outlives the frame. A depth left standing by the same longjmp only costs the in-place path:
 // past EXEC_MAX_DEPTH commands are queued, which still runs them. A name left standing is what
 // the two backstops in hooks.c read, so that one gets cleared explicitly.
 static char executing_cmd[MAX_STRING_CHARS];
@@ -257,7 +264,7 @@ static char executing_cmd[MAX_STRING_CHARS];
 #define TOKENIZED_MAX 8192
 static char last_tokenized[TOKENIZED_MAX];
 
-void ConsoleCommand_NoteTokenized(const char *text) {
+void ConsoleCommand_NoteTokenized(const char* text) {
     if (!text) {
         last_tokenized[0] = '\0';
         return;
@@ -266,7 +273,7 @@ void ConsoleCommand_NoteTokenized(const char *text) {
     snprintf(last_tokenized, sizeof(last_tokenized), "%s", text);
 }
 
-const char *ConsoleCommand_Executing(void) {
+const char* ConsoleCommand_Executing(void) {
     return executing_cmd[0] ? executing_cmd : NULL;
 }
 
@@ -274,7 +281,7 @@ void ConsoleCommand_ForgetExecuting(void) {
     executing_cmd[0] = '\0';
 }
 
-qboolean ConsoleCommand_Run(const char *cmd) {
+qboolean ConsoleCommand_Run(const char* cmd) {
     if (!cmd) {
         return qfalse;
     }

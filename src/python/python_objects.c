@@ -23,7 +23,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <string.h>
 #include <strings.h>
 
+#include "engine/game.h"
 #include "engine_fields.h"
+#include "features/scripted.h"
+#include "server/dllmain.h"
+#include "server/hooks.h"
 
 /*
  * The X-macro lists in engine_fields.h expanded through the field kinds below. Each row
@@ -437,7 +441,7 @@ static int qlx_store_charbuf(PyObject* value, char* buf, size_t size, const char
         return -1;
     }
 
-    Py_ssize_t len = 0;
+    Py_ssize_t len   = 0;
     const char* utf8 = PyUnicode_AsUTF8AndSize(value, &len);
     if (!utf8) {
         return -1;
@@ -643,20 +647,21 @@ static PyMappingMethods qlx_intarray_as_mapping = {
 };
 
 static PyTypeObject qlx_intarray_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.IntArray",
-    .tp_basicsize                          = sizeof(qlx_intarray_t),
-    .tp_dealloc                            = qlx_intarray_dealloc,
-    .tp_repr                               = qlx_intarray_repr,
-    .tp_as_sequence                        = &qlx_intarray_as_sequence,
-    .tp_as_mapping                         = &qlx_intarray_as_mapping,
-    .tp_richcompare                        = qlx_intarray_richcompare,
-    .tp_flags                              = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    .tp_doc = "A live view onto a fixed-size int array inside an engine struct.\n\n"
-              "Indexing reads and writes the engine directly, so it can be assigned to "
-              "element-wise. Assigning to the attribute it came from replaces every "
-              "element at once and requires a sequence of exactly the right length.\n\n"
-              "Each access re-derives the array, so hoist the view out of a hot loop "
-              "instead of re-reading the attribute.",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name        = "minqlxtended.IntArray",
+    .tp_basicsize   = sizeof(qlx_intarray_t),
+    .tp_dealloc     = qlx_intarray_dealloc,
+    .tp_repr        = qlx_intarray_repr,
+    .tp_as_sequence = &qlx_intarray_as_sequence,
+    .tp_as_mapping  = &qlx_intarray_as_mapping,
+    .tp_richcompare = qlx_intarray_richcompare,
+    .tp_flags       = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_doc         = "A live view onto a fixed-size int array inside an engine struct.\n\n"
+                      "Indexing reads and writes the engine directly, so it can be assigned to "
+                      "element-wise. Assigning to the attribute it came from replaces every "
+                      "element at once and requires a sequence of exactly the right length.\n\n"
+                      "Each access re-derives the array, so hoist the view out of a hot loop "
+                      "instead of re-reading the attribute.",
 };
 
 // Whole-array assignment, shared by every INTARR setter.
@@ -705,264 +710,264 @@ static int qlx_store_intarray(PyObject* value, int* out, Py_ssize_t length,
 // Each emits a getter and, where writable, a setter. PREFIX namespaces the symbols, CTYPE
 // is the struct, RESOLVE re-derives a pointer to it, FIELD the member, NAME the attribute.
 
-#define QLX_GETSET_INT(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                                \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyLong_FromLong((long)p->FIELD);                                            \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        int parsed;                                                                        \
-        if (qlx_store_int(value, &parsed, #NAME)) {                                        \
-            return -1;                                                                     \
-        }                                                                                  \
-        /*                                                                                 \
-         * A plain assignment. An int* alias would land on the next field for the        \
-         * narrower enum members here (team_t, moverState_t, ...).                          \
-         */                                                                                \
-        p->FIELD = parsed;                                                                 \
-        return 0;                                                                          \
+#define QLX_GETSET_INT(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                          \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return PyLong_FromLong((long)p->FIELD);                                      \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        int parsed;                                                                  \
+        if (qlx_store_int(value, &parsed, #NAME)) {                                  \
+            return -1;                                                               \
+        }                                                                            \
+        /*                                                                           \
+         * A plain assignment. An int* alias would land on the next field for the    \
+         * narrower enum members here (team_t, moverState_t, ...).                   \
+         */                                                                          \
+        p->FIELD = parsed;                                                           \
+        return 0;                                                                    \
     }
 
 /*
  * Getter-only kinds. bg_itemlist sits in .data.rel.ro, inside PT_GNU_RELRO, which glibc
  * mprotects PROT_READ after relocation, so a setter for one of Item's scalars would fault.
  */
-#define QLX_GETSET_INT_RO(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                             \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        return p ? PyLong_FromLong((long)p->FIELD) : NULL;                                 \
+#define QLX_GETSET_INT_RO(PREFIX, CTYPE, RESOLVE, FIELD, NAME)            \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) { \
+        (void)closure;                                                    \
+        CTYPE* p = RESOLVE(self);                                         \
+        return p ? PyLong_FromLong((long)p->FIELD) : NULL;                \
     }
 
-#define QLX_GETSET_UINT_RO(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                            \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        return p ? PyLong_FromUnsignedLong((unsigned long)p->FIELD) : NULL;                \
+#define QLX_GETSET_UINT_RO(PREFIX, CTYPE, RESOLVE, FIELD, NAME)             \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {   \
+        (void)closure;                                                      \
+        CTYPE* p = RESOLVE(self);                                           \
+        return p ? PyLong_FromUnsignedLong((unsigned long)p->FIELD) : NULL; \
     }
 
-#define QLX_GETSET_BOOL_RO(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                            \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        return p ? PyBool_FromLong((long)p->FIELD) : NULL;                                 \
+#define QLX_GETSET_BOOL_RO(PREFIX, CTYPE, RESOLVE, FIELD, NAME)           \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) { \
+        (void)closure;                                                    \
+        CTYPE* p = RESOLVE(self);                                         \
+        return p ? PyBool_FromLong((long)p->FIELD) : NULL;                \
     }
 
 /*
  * Narrow integer members, given their own kinds so the value is range-checked against what
  * fits. Otherwise assigning 300 to a movement axis silently becomes 44.
  */
-#define QLX_GETSET_SCHAR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                              \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyLong_FromLong((long)(signed char)p->FIELD);                               \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        int parsed;                                                                        \
-        if (qlx_store_int(value, &parsed, #NAME)) {                                        \
-            return -1;                                                                     \
-        }                                                                                  \
-        if (parsed < -128 || parsed > 127) {                                               \
-            PyErr_Format(PyExc_OverflowError, "'%s' takes -128 to 127", #NAME);            \
-            return -1;                                                                     \
-        }                                                                                  \
-        p->FIELD = (signed char)parsed;                                                    \
-        return 0;                                                                          \
+#define QLX_GETSET_SCHAR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                        \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return PyLong_FromLong((long)(signed char)p->FIELD);                         \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        int parsed;                                                                  \
+        if (qlx_store_int(value, &parsed, #NAME)) {                                  \
+            return -1;                                                               \
+        }                                                                            \
+        if (parsed < -128 || parsed > 127) {                                         \
+            PyErr_Format(PyExc_OverflowError, "'%s' takes -128 to 127", #NAME);      \
+            return -1;                                                               \
+        }                                                                            \
+        p->FIELD = (signed char)parsed;                                              \
+        return 0;                                                                    \
     }
 
-#define QLX_GETSET_BYTE(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                               \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyLong_FromUnsignedLong((unsigned long)(unsigned char)p->FIELD);            \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        int parsed;                                                                        \
-        if (qlx_store_int(value, &parsed, #NAME)) {                                        \
-            return -1;                                                                     \
-        }                                                                                  \
-        if (parsed < 0 || parsed > 255) {                                                  \
-            PyErr_Format(PyExc_OverflowError, "'%s' takes 0 to 255", #NAME);               \
-            return -1;                                                                     \
-        }                                                                                  \
-        p->FIELD = (unsigned char)parsed;                                                  \
-        return 0;                                                                          \
+#define QLX_GETSET_BYTE(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                         \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return PyLong_FromUnsignedLong((unsigned long)(unsigned char)p->FIELD);      \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        int parsed;                                                                  \
+        if (qlx_store_int(value, &parsed, #NAME)) {                                  \
+            return -1;                                                               \
+        }                                                                            \
+        if (parsed < 0 || parsed > 255) {                                            \
+            PyErr_Format(PyExc_OverflowError, "'%s' takes 0 to 255", #NAME);         \
+            return -1;                                                               \
+        }                                                                            \
+        p->FIELD = (unsigned char)parsed;                                            \
+        return 0;                                                                    \
     }
 
-#define QLX_GETSET_UINT(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                               \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyLong_FromUnsignedLong((unsigned long)p->FIELD);                           \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        if (qlx_check_assignable(value, #NAME)) {                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        unsigned long v = PyLong_AsUnsignedLong(value);                                    \
-        if (v == (unsigned long)-1 && PyErr_Occurred()) {                                  \
-            return -1;                                                                     \
-        }                                                                                  \
-        if (v > UINT_MAX) {                                                                \
-            PyErr_Format(PyExc_OverflowError, "'%s' does not fit in an unsigned int",      \
-                         #NAME);                                                           \
-            return -1;                                                                     \
-        }                                                                                  \
-        p->FIELD = (unsigned int)v;                                                        \
-        return 0;                                                                          \
+#define QLX_GETSET_UINT(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                          \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {             \
+        (void)closure;                                                                \
+        CTYPE* p = RESOLVE(self);                                                     \
+        if (!p) {                                                                     \
+            return NULL;                                                              \
+        }                                                                             \
+        return PyLong_FromUnsignedLong((unsigned long)p->FIELD);                      \
+    }                                                                                 \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {  \
+        (void)closure;                                                                \
+        CTYPE* p = RESOLVE(self);                                                     \
+        if (!p) {                                                                     \
+            return -1;                                                                \
+        }                                                                             \
+        if (qlx_check_assignable(value, #NAME)) {                                     \
+            return -1;                                                                \
+        }                                                                             \
+        unsigned long v = PyLong_AsUnsignedLong(value);                               \
+        if (v == (unsigned long)-1 && PyErr_Occurred()) {                             \
+            return -1;                                                                \
+        }                                                                             \
+        if (v > UINT_MAX) {                                                           \
+            PyErr_Format(PyExc_OverflowError, "'%s' does not fit in an unsigned int", \
+                         #NAME);                                                      \
+            return -1;                                                                \
+        }                                                                             \
+        p->FIELD = (unsigned int)v;                                                   \
+        return 0;                                                                     \
     }
 
 // Steam IDs, which do not fit in anything narrower.
-#define QLX_GETSET_U64(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                                \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyLong_FromUnsignedLongLong((unsigned long long)p->FIELD);                  \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        if (qlx_check_assignable(value, #NAME)) {                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        unsigned long long v = PyLong_AsUnsignedLongLong(value);                           \
-        if (v == (unsigned long long)-1 && PyErr_Occurred()) {                             \
-            return -1;                                                                     \
-        }                                                                                  \
-        p->FIELD = (uint64_t)v;                                                            \
-        return 0;                                                                          \
+#define QLX_GETSET_U64(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                          \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return PyLong_FromUnsignedLongLong((unsigned long long)p->FIELD);            \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        if (qlx_check_assignable(value, #NAME)) {                                    \
+            return -1;                                                               \
+        }                                                                            \
+        unsigned long long v = PyLong_AsUnsignedLongLong(value);                     \
+        if (v == (unsigned long long)-1 && PyErr_Occurred()) {                       \
+            return -1;                                                               \
+        }                                                                            \
+        p->FIELD = (uint64_t)v;                                                      \
+        return 0;                                                                    \
     }
 
 /*
  * qboolean is a two-value enum, so this is the one kind that does not report the raw C
  * type. Writes take anything truthy.
  */
-#define QLX_GETSET_BOOL(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                               \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyBool_FromLong((long)p->FIELD);                                            \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        return qlx_store_bool(value, &p->FIELD, #NAME);                                    \
+#define QLX_GETSET_BOOL(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                         \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return PyBool_FromLong((long)p->FIELD);                                      \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        return qlx_store_bool(value, &p->FIELD, #NAME);                              \
     }
 
 // Reuses the Vector3 struct sequence, so an origin here is the same type as the one
 // player_state() reports. Writes take any three-element sequence of numbers.
-#define QLX_GETSET_VEC3(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                               \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyMinqlxtended_Vector3(p->FIELD);                                           \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        return qlx_store_vec3(value, p->FIELD, #NAME);                                     \
+#define QLX_GETSET_VEC3(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                         \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return PyMinqlxtended_Vector3(p->FIELD);                                     \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        return qlx_store_vec3(value, p->FIELD, #NAME);                               \
     }
 
-#define QLX_GETSET_CHARBUF(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                            \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return qlx_load_charbuf(p->FIELD, sizeof(p->FIELD));                               \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        return qlx_store_charbuf(value, p->FIELD, sizeof(p->FIELD), #NAME);                \
+#define QLX_GETSET_CHARBUF(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                      \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return qlx_load_charbuf(p->FIELD, sizeof(p->FIELD));                         \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        return qlx_store_charbuf(value, p->FIELD, sizeof(p->FIELD), #NAME);          \
     }
 
 /*
  * The getter hands back an IntArray view so elements can be assigned; the setter replaces
  * the whole array at exactly its length. The thunk lets the view re-derive without a pointer.
  */
-#define QLX_GETSET_INTARR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                             \
-    static int* PREFIX##_arr_##NAME(PyObject* owner, Py_ssize_t* length) {                 \
-        CTYPE* p = RESOLVE(owner);                                                         \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        *length = (Py_ssize_t)(sizeof(p->FIELD) / sizeof(p->FIELD[0]));                    \
-        return p->FIELD;                                                                   \
-    }                                                                                      \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return qlx_intarray_new(self, PREFIX##_arr_##NAME, #NAME);                         \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        return qlx_store_intarray(value, p->FIELD,                                         \
-                                  (Py_ssize_t)(sizeof(p->FIELD) / sizeof(p->FIELD[0])),    \
-                                  #NAME);                                                  \
+#define QLX_GETSET_INTARR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                          \
+    static int* PREFIX##_arr_##NAME(PyObject* owner, Py_ssize_t* length) {              \
+        CTYPE* p = RESOLVE(owner);                                                      \
+        if (!p) {                                                                       \
+            return NULL;                                                                \
+        }                                                                               \
+        *length = (Py_ssize_t)(sizeof(p->FIELD) / sizeof(p->FIELD[0]));                 \
+        return p->FIELD;                                                                \
+    }                                                                                   \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {               \
+        (void)closure;                                                                  \
+        CTYPE* p = RESOLVE(self);                                                       \
+        if (!p) {                                                                       \
+            return NULL;                                                                \
+        }                                                                               \
+        return qlx_intarray_new(self, PREFIX##_arr_##NAME, #NAME);                      \
+    }                                                                                   \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {    \
+        (void)closure;                                                                  \
+        CTYPE* p = RESOLVE(self);                                                       \
+        if (!p) {                                                                       \
+            return -1;                                                                  \
+        }                                                                               \
+        return qlx_store_intarray(value, p->FIELD,                                      \
+                                  (Py_ssize_t)(sizeof(p->FIELD) / sizeof(p->FIELD[0])), \
+                                  #NAME);                                               \
     }
 
 /*
@@ -984,73 +989,73 @@ static int qlx_teamlock_write(Py_ssize_t index, int value, const char* name) {
 
 // Read-only sub-object view. No setter: assigning a whole playerState_t or roundState_t
 // from Python is a memcpy footgun with no legitimate use. Assign its members instead.
-#define QLX_GET_SUBOBJ(PREFIX, TYPE, NAME)                                                 \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        return qlx_ref_new(&TYPE, ((qlx_ref_t*)self)->index);                              \
+#define QLX_GET_SUBOBJ(PREFIX, TYPE, NAME)                                \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) { \
+        (void)closure;                                                    \
+        return qlx_ref_new(&TYPE, ((qlx_ref_t*)self)->index);             \
     }
 
-#define QLX_GETSET_FLOAT(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                              \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyFloat_FromDouble((double)p->FIELD);                                       \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        if (qlx_check_assignable(value, #NAME)) {                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        double v = PyFloat_AsDouble(value);                                                \
-        if (v == -1.0 && PyErr_Occurred()) {                                               \
-            return -1;                                                                     \
-        }                                                                                  \
-        p->FIELD = (float)v;                                                               \
-        return 0;                                                                          \
+#define QLX_GETSET_FLOAT(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                        \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return PyFloat_FromDouble((double)p->FIELD);                                 \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        if (qlx_check_assignable(value, #NAME)) {                                    \
+            return -1;                                                               \
+        }                                                                            \
+        double v = PyFloat_AsDouble(value);                                          \
+        if (v == -1.0 && PyErr_Occurred()) {                                         \
+            return -1;                                                               \
+        }                                                                            \
+        p->FIELD = (float)v;                                                         \
+        return 0;                                                                    \
     }
 
 /*
- * A char* member, read-only: these point at strings the game module owns, mostly the map's
+ * A char* member, read-only: these point at strings that belong to the game module, mostly the map's
  * entity-string arena. Inline char[N] members are writable; see QLX_GETSET_CHARBUF.
  */
-#define QLX_GETSET_CHARPTR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                            \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        if (!p->FIELD) {                                                                   \
-            Py_RETURN_NONE;                                                                \
-        }                                                                                  \
-        return PyUnicode_DecodeUTF8(p->FIELD, (Py_ssize_t)strlen(p->FIELD), "ignore");     \
+#define QLX_GETSET_CHARPTR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                        \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {              \
+        (void)closure;                                                                 \
+        CTYPE* p = RESOLVE(self);                                                      \
+        if (!p) {                                                                      \
+            return NULL;                                                               \
+        }                                                                              \
+        if (!p->FIELD) {                                                               \
+            Py_RETURN_NONE;                                                            \
+        }                                                                              \
+        return PyUnicode_DecodeUTF8(p->FIELD, (Py_ssize_t)strlen(p->FIELD), "ignore"); \
     }
 
 // A gentity_t* member. Hands back an Entity so ent.parent.classname works in one hop;
 // Entity.number gives the index back when that is what was wanted.
-#define QLX_GETSET_ENTREF(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                             \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return qlx_entity_from_ptr(p->FIELD);                                              \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        return qlx_store_entref(value, (gentity_t**)&p->FIELD, #NAME);                     \
+#define QLX_GETSET_ENTREF(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                       \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return qlx_entity_from_ptr(p->FIELD);                                        \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        return qlx_store_entref(value, (gentity_t**)&p->FIELD, #NAME);               \
     }
 
 /*
@@ -1058,111 +1063,123 @@ static int qlx_teamlock_write(Py_ssize_t index, int value, const char* name) {
  * reports. Fifteen fields to sixteen ints: index 0 is WP_NONE, which the getter skips and
  * an assignment leaves alone, so the values land on arr[1..15].
  */
-#define QLX_GETSET_WEAPONS(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                            \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyMinqlxtended_Weapons(p->FIELD);                                           \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        return qlx_store_intarray(value, p->FIELD + 1, MAX_WEAPONS - 1, #NAME);            \
+#define QLX_GETSET_WEAPONS(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                      \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {            \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return NULL;                                                             \
+        }                                                                            \
+        return PyMinqlxtended_Weapons(p->FIELD);                                     \
+    }                                                                                \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)closure;                                                               \
+        CTYPE* p = RESOLVE(self);                                                    \
+        if (!p) {                                                                    \
+            return -1;                                                               \
+        }                                                                            \
+        return qlx_store_intarray(value, p->FIELD + 1, MAX_WEAPONS - 1, #NAME);      \
     }
 
 // An array of gentity_t*, read-only. Writing one is niche enough to leave until asked.
-#define QLX_GETSET_ENTREFARR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                          \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        Py_ssize_t count = (Py_ssize_t)(sizeof(p->FIELD) / sizeof(p->FIELD[0]));           \
-        PyObject* tuple  = PyTuple_New(count);                                             \
-        if (!tuple) {                                                                      \
-            return NULL;                                                                   \
-        }                                                                                  \
-        for (Py_ssize_t i = 0; i < count; i++) {                                           \
-            PyObject* item = qlx_entity_from_ptr(p->FIELD[i]);                             \
-            if (!item) {                                                                   \
-                Py_DECREF(tuple);                                                          \
-                return NULL;                                                               \
-            }                                                                              \
-            PyTuple_SET_ITEM(tuple, i, item);                                              \
-        }                                                                                  \
-        return tuple;                                                                      \
+#define QLX_GETSET_ENTREFARR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {        \
+        (void)closure;                                                           \
+        CTYPE* p = RESOLVE(self);                                                \
+        if (!p) {                                                                \
+            return NULL;                                                         \
+        }                                                                        \
+        Py_ssize_t count = (Py_ssize_t)(sizeof(p->FIELD) / sizeof(p->FIELD[0])); \
+        PyObject* tuple  = PyTuple_New(count);                                   \
+        if (!tuple) {                                                            \
+            return NULL;                                                         \
+        }                                                                        \
+        for (Py_ssize_t i = 0; i < count; i++) {                                 \
+            PyObject* item = qlx_entity_from_ptr(p->FIELD[i]);                   \
+            if (!item) {                                                         \
+                Py_DECREF(tuple);                                                \
+                return NULL;                                                     \
+            }                                                                    \
+            PyTuple_SET_ITEM(tuple, i, item);                                    \
+        }                                                                        \
+        return tuple;                                                            \
     }
 
 /*
- * A callback member as a raw address, through a void* alias. A Python callable is refused:
- * it would be invoked from the game thread with no GIL acquisition, which deadlocks.
+ * A callback member, through a void* alias. It reads as the raw address, or as the Python
+ * function when one was assigned. Assigning a function stores it in scripted.c and puts that
+ * file's C function for the field in the entity; framethink has none and refuses.
  */
-#define QLX_GETSET_FNPTR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                              \
-    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                  \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return NULL;                                                                   \
-        }                                                                                  \
-        void* fn = *(void**)&p->FIELD;                                                     \
-        if (!fn) {                                                                         \
-            Py_RETURN_NONE;                                                                \
-        }                                                                                  \
-        return PyLong_FromVoidPtr(fn);                                                     \
-    }                                                                                      \
-    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {       \
-        (void)closure;                                                                     \
-        CTYPE* p = RESOLVE(self);                                                          \
-        if (!p) {                                                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        if (qlx_check_assignable(value, #NAME)) {                                          \
-            return -1;                                                                     \
-        }                                                                                  \
-        if (value == Py_None) {                                                            \
-            *(void**)&p->FIELD = NULL;                                                     \
-            return 0;                                                                      \
-        }                                                                                  \
-        if (PyCallable_Check(value)) {                                                     \
-            PyErr_Format(PyExc_TypeError,                                                  \
-                         "'%s' cannot be a Python callable; it is called from the game "   \
-                         "thread with no GIL held. Assign an address read from another "   \
-                         "entity, or 0 to clear it.",                                      \
-                         #NAME);                                                           \
-            return -1;                                                                     \
-        }                                                                                  \
-        void* fn = PyLong_AsVoidPtr(value);                                                \
-        if (!fn && PyErr_Occurred()) {                                                     \
-            return -1;                                                                     \
-        }                                                                                  \
-        *(void**)&p->FIELD = fn;                                                           \
-        return 0;                                                                          \
+#define QLX_GETSET_FNPTR(PREFIX, CTYPE, RESOLVE, FIELD, NAME)                            \
+    static PyObject* PREFIX##_get_##NAME(PyObject* self, void* closure) {                \
+        (void)closure;                                                                   \
+        CTYPE* p = RESOLVE(self);                                                        \
+        if (!p) {                                                                        \
+            return NULL;                                                                 \
+        }                                                                                \
+        void* fn = *(void**)&p->FIELD;                                                   \
+        if (!fn) {                                                                       \
+            Py_RETURN_NONE;                                                              \
+        }                                                                                \
+        PyObject* script = Scripted_Lookup((int)(p - g_entities), #NAME, fn);            \
+        if (script) {                                                                    \
+            return Py_NewRef(script);                                                    \
+        }                                                                                \
+        return PyLong_FromVoidPtr(fn);                                                   \
+    }                                                                                    \
+    static int PREFIX##_set_##NAME(PyObject* self, PyObject* value, void* closure) {     \
+        (void)closure;                                                                   \
+        CTYPE* p = RESOLVE(self);                                                        \
+        if (!p) {                                                                        \
+            return -1;                                                                   \
+        }                                                                                \
+        if (qlx_check_assignable(value, #NAME)) {                                        \
+            return -1;                                                                   \
+        }                                                                                \
+        int entity = (int)(p - g_entities);                                              \
+        if (value == Py_None) {                                                          \
+            Scripted_Forget(entity, #NAME);                                              \
+            *(void**)&p->FIELD = NULL;                                                   \
+            return 0;                                                                    \
+        }                                                                                \
+        if (PyCallable_Check(value)) {                                                   \
+            void* stub = Scripted_Assign(entity, #NAME, value);                          \
+            if (!stub) {                                                                 \
+                PyErr_Format(PyExc_TypeError,                                            \
+                             "'%s' cannot be a Python function. Assign an address read " \
+                             "from another entity, or None to clear it.",                \
+                             #NAME);                                                     \
+                return -1;                                                               \
+            }                                                                            \
+            *(void**)&p->FIELD = stub;                                                   \
+            return 0;                                                                    \
+        }                                                                                \
+        void* fn = PyLong_AsVoidPtr(value);                                              \
+        if (!fn && PyErr_Occurred()) {                                                   \
+            return -1;                                                                   \
+        }                                                                                \
+        Scripted_Forget(entity, #NAME);                                                  \
+        *(void**)&p->FIELD = fn;                                                         \
+        return 0;                                                                        \
     }
 
 /*
  * QLX_SETTER yields NULL for the read-only kinds, which CPython turns into the right
  * AttributeError. QLX_DOC falls back to naming the C field.
  */
-#define QLX_SETTER_INT(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_BOOL(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_VEC3(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_CHARBUF(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_INTARR(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_WEAPONS(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_FLOAT(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_ENTREF(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_FNPTR(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_SCHAR(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_BYTE(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_UINT(PREFIX, NAME) (setter)PREFIX##_set_##NAME
-#define QLX_SETTER_U64(PREFIX, NAME) (setter)PREFIX##_set_##NAME
+#define QLX_SETTER_INT(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_BOOL(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_VEC3(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_CHARBUF(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_INTARR(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_WEAPONS(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_FLOAT(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_ENTREF(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_FNPTR(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_SCHAR(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_BYTE(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_UINT(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
+#define QLX_SETTER_U64(PREFIX, NAME) ((setter)PREFIX##_set_##NAME)
 #define QLX_SETTER_CHARPTR(PREFIX, NAME) NULL
 #define QLX_SETTER_ENTREFARR(PREFIX, NAME) NULL
 #define QLX_SETTER_INT_RO(PREFIX, NAME) NULL
@@ -1174,12 +1191,12 @@ static int qlx_teamlock_write(Py_ssize_t index, int value, const char* name) {
 
 /*
  * The KIND column is hand-written, so this checks it: CHARBUF on a char* memcpys over a
- * pointer the game module owns, and WEAPONS on an array under 16 ints reads and writes
+ * pointer that belongs to the game module, and WEAPONS on an array under 16 ints reads and writes
  * past the end.
  */
 #define QLX_FIELD_TYPE(CTYPE, FIELD) __typeof__(((CTYPE*)0)->FIELD)
 #define QLX_FIELD_SIZE(CTYPE, FIELD) sizeof(((CTYPE*)0)->FIELD)
-#define QLX_FIELD_IS(CTYPE, FIELD, T)                                                      \
+#define QLX_FIELD_IS(CTYPE, FIELD, T) \
     __builtin_types_compatible_p(QLX_FIELD_TYPE(CTYPE, FIELD), T)
 
 #define QLX_KIND_OK_INT(CTYPE, FIELD) (QLX_FIELD_SIZE(CTYPE, FIELD) == sizeof(int))
@@ -1188,8 +1205,8 @@ static int qlx_teamlock_write(Py_ssize_t index, int value, const char* name) {
  * reverse test is no use for INT: gcc gives an enum with no negative enumerator an
  * unsigned underlying type.
  */
-#define QLX_KIND_OK_UINT(CTYPE, FIELD)                                                     \
-    (QLX_FIELD_SIZE(CTYPE, FIELD) == sizeof(unsigned int) &&                               \
+#define QLX_KIND_OK_UINT(CTYPE, FIELD)                       \
+    (QLX_FIELD_SIZE(CTYPE, FIELD) == sizeof(unsigned int) && \
      (QLX_FIELD_TYPE(CTYPE, FIELD)) - 1 > 0)
 // The read-only kinds check the same thing their writable counterparts do.
 #define QLX_KIND_OK_INT_RO(CTYPE, FIELD) QLX_KIND_OK_INT(CTYPE, FIELD)
@@ -1201,23 +1218,23 @@ static int qlx_teamlock_write(Py_ssize_t index, int value, const char* name) {
 #define QLX_KIND_OK_BOOL(CTYPE, FIELD) QLX_FIELD_IS(CTYPE, FIELD, qboolean)
 #define QLX_KIND_OK_FLOAT(CTYPE, FIELD) QLX_FIELD_IS(CTYPE, FIELD, float)
 #define QLX_KIND_OK_VEC3(CTYPE, FIELD) QLX_FIELD_IS(CTYPE, FIELD, vec3_t)
-#define QLX_KIND_OK_CHARBUF(CTYPE, FIELD)                                                  \
+#define QLX_KIND_OK_CHARBUF(CTYPE, FIELD) \
     QLX_FIELD_IS(CTYPE, FIELD, char[QLX_FIELD_SIZE(CTYPE, FIELD)])
-#define QLX_KIND_OK_CHARPTR(CTYPE, FIELD)                                                  \
+#define QLX_KIND_OK_CHARPTR(CTYPE, FIELD) \
     (QLX_FIELD_IS(CTYPE, FIELD, char*) || QLX_FIELD_IS(CTYPE, FIELD, const char*))
-#define QLX_KIND_OK_INTARR(CTYPE, FIELD)                                                   \
+#define QLX_KIND_OK_INTARR(CTYPE, FIELD) \
     QLX_FIELD_IS(CTYPE, FIELD, int[QLX_FIELD_SIZE(CTYPE, FIELD) / sizeof(int)])
 #define QLX_KIND_OK_WEAPONS(CTYPE, FIELD) QLX_FIELD_IS(CTYPE, FIELD, int[MAX_WEAPONS])
 #define QLX_KIND_OK_ENTREF(CTYPE, FIELD) QLX_FIELD_IS(CTYPE, FIELD, gentity_t*)
-#define QLX_KIND_OK_ENTREFARR(CTYPE, FIELD)                                                \
-    QLX_FIELD_IS(CTYPE, FIELD,                                                             \
+#define QLX_KIND_OK_ENTREFARR(CTYPE, FIELD) \
+    QLX_FIELD_IS(CTYPE, FIELD,              \
                  gentity_t * [QLX_FIELD_SIZE(CTYPE, FIELD) / sizeof(gentity_t*)])
 #define QLX_KIND_OK_FNPTR(CTYPE, FIELD) (QLX_FIELD_SIZE(CTYPE, FIELD) == sizeof(void*))
 
-#define QLX_KIND_ASSERT(KIND, CTYPE, FIELD, NAME)                                          \
-    _Static_assert(QLX_KIND_OK_##KIND(CTYPE, FIELD),                                       \
-                   #CTYPE "." #FIELD " is not a " #KIND " field; " #NAME                   \
-                          " would read it as one. Fix the KIND column in "                 \
+#define QLX_KIND_ASSERT(KIND, CTYPE, FIELD, NAME)                          \
+    _Static_assert(QLX_KIND_OK_##KIND(CTYPE, FIELD),                       \
+                   #CTYPE "." #FIELD " is not a " #KIND " field; " #NAME   \
+                          " would read it as one. Fix the KIND column in " \
                           "engine_fields.h.");
 
 // Singleton plumbing
@@ -1259,42 +1276,43 @@ static PyObject* qlx_singleton_repr(PyObject* self) {
 
 // RoundState
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(rst, roundState_t, qlx_roundstate, FIELD, NAME)
 ROUNDSTATE_FIELDS(X)
 #undef X
 
 static PyGetSetDef qlx_roundstate_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)rst_get_##NAME, QLX_SETTER(KIND, rst, NAME),                           \
+#define X(KIND, FIELD, NAME, OFF, DOC)                           \
+    {#NAME, (getter)rst_get_##NAME, QLX_SETTER(KIND, rst, NAME), \
      QLX_DOC(roundState_t, FIELD, DOC), NULL},
     ROUNDSTATE_FIELDS(X)
 #undef X
         {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(roundState_t, FIELD) == (OFF),                                 \
-                   "roundState_t." #FIELD " moved; minqlxtended.level.round." #NAME        \
-                   " reads it");                                                           \
+#define X(KIND, FIELD, NAME, OFF, DOC)                                              \
+    _Static_assert(offsetof(roundState_t, FIELD) == (OFF),                          \
+                   "roundState_t." #FIELD " moved; minqlxtended.level.round." #NAME \
+                   " reads it");                                                    \
     QLX_KIND_ASSERT(KIND, roundState_t, FIELD, NAME)
 ROUNDSTATE_FIELDS(X)
 #undef X
 
 static PyTypeObject qlx_roundstate_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.RoundStateView",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_singleton_repr,
-    .tp_getset                             = qlx_roundstate_getset,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    .tp_doc   = "The round state of a round-based gametype, as minqlxtended.level.round.\n\n"
-                "Game thread only: these read and write live engine memory with no lock. "
-                "Marshal with minqlxtended.next_frame if you are on a worker thread.",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name      = "minqlxtended.RoundStateView",
+    .tp_basicsize = sizeof(qlx_ref_t),
+    .tp_dealloc   = qlx_ref_dealloc,
+    .tp_repr      = qlx_singleton_repr,
+    .tp_getset    = qlx_roundstate_getset,
+    .tp_flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_doc       = "The round state of a round-based gametype, as minqlxtended.level.round.\n\n"
+                    "Game thread only: these read and write live engine memory with no lock. "
+                    "Marshal with minqlxtended.next_frame if you are on a worker thread.",
 };
 
 // Level
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(lvl, level_locals_t, qlx_level, FIELD, NAME)
 LEVEL_FIELDS(X)
 #undef X
@@ -1302,8 +1320,8 @@ LEVEL_FIELDS(X)
 QLX_GET_SUBOBJ(lvl, qlx_roundstate_type, round)
 
 static PyGetSetDef qlx_level_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)lvl_get_##NAME, QLX_SETTER(KIND, lvl, NAME),                           \
+#define X(KIND, FIELD, NAME, OFF, DOC)                           \
+    {#NAME, (getter)lvl_get_##NAME, QLX_SETTER(KIND, lvl, NAME), \
      QLX_DOC(level_locals_t, FIELD, DOC), NULL},
     LEVEL_FIELDS(X)
 #undef X
@@ -1311,39 +1329,40 @@ static PyGetSetDef qlx_level_getset[] = {
         {"round", (getter)lvl_get_round, NULL,
          "The roundState_t sub-object, for round-based gametypes.", NULL},
 
-        /*
-         * Four short aliases, sharing the accessors above. The list is closed; new fields
-         * get their mechanical name and nothing else.
-         */
-        {"num_playing", (getter)lvl_get_num_playing_clients,
-         (setter)lvl_set_num_playing_clients, "Alias for num_playing_clients.", NULL},
-        {"vote_caller", (getter)lvl_get_pending_vote_caller,
-         (setter)lvl_set_pending_vote_caller, "Alias for pending_vote_caller.", NULL},
-        {"pause_begin", (getter)lvl_get_time_pause_begin, (setter)lvl_set_time_pause_begin,
-         "Alias for time_pause_begin.", NULL},
-        {"round_state", (getter)rst_get_current, (setter)rst_set_current,
-         "Alias for level.round.current.", NULL},
-        {NULL}};
+    /*
+     * Four short aliases, sharing the accessors above. The list is closed; new fields
+     * get their mechanical name and nothing else.
+     */
+    {"num_playing", (getter)lvl_get_num_playing_clients,
+     (setter)lvl_set_num_playing_clients, "Alias for num_playing_clients.", NULL},
+    {"vote_caller", (getter)lvl_get_pending_vote_caller,
+     (setter)lvl_set_pending_vote_caller, "Alias for pending_vote_caller.", NULL},
+    {"pause_begin", (getter)lvl_get_time_pause_begin, (setter)lvl_set_time_pause_begin,
+     "Alias for time_pause_begin.", NULL},
+    {"round_state", (getter)rst_get_current, (setter)rst_set_current,
+     "Alias for level.round.current.", NULL},
+    {NULL}};
 
 /*
- * A regression guard only: the offsets come from the header this checks. quake_common.h's
+ * A regression guard only: the offsets come from the header this checks. engine/game.h's
  * disassembly-derived assertions are what pin level_locals_t to the game module.
  */
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(level_locals_t, FIELD) == (OFF),                               \
-                   "level_locals_t." #FIELD " moved; minqlxtended.level." #NAME            \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                                          \
+    _Static_assert(offsetof(level_locals_t, FIELD) == (OFF),                    \
+                   "level_locals_t." #FIELD " moved; minqlxtended.level." #NAME \
+                   " reads it. Re-run tools/gen_field_offsets.py.");            \
     QLX_KIND_ASSERT(KIND, level_locals_t, FIELD, NAME)
 LEVEL_FIELDS(X)
 #undef X
 
 static PyTypeObject qlx_level_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.Level",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_singleton_repr,
-    .tp_getset                             = qlx_level_getset,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name      = "minqlxtended.Level",
+    .tp_basicsize = sizeof(qlx_ref_t),
+    .tp_dealloc   = qlx_ref_dealloc,
+    .tp_repr      = qlx_singleton_repr,
+    .tp_getset    = qlx_level_getset,
+    .tp_flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
     .tp_doc =
         "The game module's level state, as the singleton minqlxtended.level.\n\n"
         "Reading an attribute dereferences the engine's own level_locals_t, and assigning "
@@ -1368,27 +1387,27 @@ static PyTypeObject qlx_level_type = {
  * Hand-written: there is no struct to generate from, and QLX_GETSET_INT and friends are
  * parameterised on a struct type and expand to p->FIELD. Each accessor reads its own global.
  */
-#define QLX_MPS_GETSET_INT(NAME, GLOBAL)                                                   \
-    static PyObject* mps_get_##NAME(PyObject* self, void* closure) {                       \
-        (void)self;                                                                        \
-        (void)closure;                                                                     \
-        if (!qlx_matchstate_ready()) {                                                     \
-            return NULL;                                                                   \
-        }                                                                                  \
-        return PyLong_FromLong((long)*GLOBAL);                                             \
-    }                                                                                      \
-    static int mps_set_##NAME(PyObject* self, PyObject* value, void* closure) {            \
-        (void)self;                                                                        \
-        (void)closure;                                                                     \
-        if (!qlx_matchstate_ready()) {                                                     \
-            return -1;                                                                     \
-        }                                                                                  \
-        int parsed;                                                                        \
-        if (qlx_store_int(value, &parsed, #NAME)) {                                        \
-            return -1;                                                                     \
-        }                                                                                  \
-        *GLOBAL = parsed;                                                                  \
-        return 0;                                                                          \
+#define QLX_MPS_GETSET_INT(NAME, GLOBAL)                                        \
+    static PyObject* mps_get_##NAME(PyObject* self, void* closure) {            \
+        (void)self;                                                             \
+        (void)closure;                                                          \
+        if (!qlx_matchstate_ready()) {                                          \
+            return NULL;                                                        \
+        }                                                                       \
+        return PyLong_FromLong((long)*GLOBAL);                                  \
+    }                                                                           \
+    static int mps_set_##NAME(PyObject* self, PyObject* value, void* closure) { \
+        (void)self;                                                             \
+        (void)closure;                                                          \
+        if (!qlx_matchstate_ready()) {                                          \
+            return -1;                                                          \
+        }                                                                       \
+        int parsed;                                                             \
+        if (qlx_store_int(value, &parsed, #NAME)) {                             \
+            return -1;                                                          \
+        }                                                                       \
+        *GLOBAL = parsed;                                                       \
+        return 0;                                                               \
     }
 
 QLX_MPS_GETSET_INT(unpause_time, mp_unpauseTime)
@@ -1530,12 +1549,13 @@ static PyGetSetDef qlx_matchstate_getset[] = {
     {NULL}};
 
 static PyTypeObject qlx_matchstate_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.MatchState",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_singleton_repr,
-    .tp_getset                             = qlx_matchstate_getset,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name      = "minqlxtended.MatchState",
+    .tp_basicsize = sizeof(qlx_ref_t),
+    .tp_dealloc   = qlx_ref_dealloc,
+    .tp_repr      = qlx_singleton_repr,
+    .tp_getset    = qlx_matchstate_getset,
+    .tp_flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
     .tp_doc =
         "The game module's match-play state, as the singleton minqlxtended.match_state.\n\n"
         "Pauses, timeouts and the per-team join locks. These live in the game module's own "
@@ -1551,34 +1571,35 @@ static PyTypeObject qlx_matchstate_type = {
 
 // Server and ServerStatic: the other two singletons. Same shape as Level: no index, one global behind each.
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(srv, server_t, qlx_server, FIELD, NAME)
 SERVER_FIELDS(X)
 #undef X
 
 static PyGetSetDef qlx_server_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)srv_get_##NAME, QLX_SETTER(KIND, srv, NAME),                           \
+#define X(KIND, FIELD, NAME, OFF, DOC)                           \
+    {#NAME, (getter)srv_get_##NAME, QLX_SETTER(KIND, srv, NAME), \
      QLX_DOC(server_t, FIELD, DOC), NULL},
     SERVER_FIELDS(X)
 #undef X
         {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(server_t, FIELD) == (OFF),                                     \
-                   "server_t." #FIELD " moved; minqlxtended.server." #NAME                 \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                                     \
+    _Static_assert(offsetof(server_t, FIELD) == (OFF),                     \
+                   "server_t." #FIELD " moved; minqlxtended.server." #NAME \
+                   " reads it. Re-run tools/gen_field_offsets.py.");       \
     QLX_KIND_ASSERT(KIND, server_t, FIELD, NAME)
 SERVER_FIELDS(X)
 #undef X
 
 static PyTypeObject qlx_server_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.Server",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_singleton_repr,
-    .tp_getset                             = qlx_server_getset,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name      = "minqlxtended.Server",
+    .tp_basicsize = sizeof(qlx_ref_t),
+    .tp_dealloc   = qlx_ref_dealloc,
+    .tp_repr      = qlx_singleton_repr,
+    .tp_getset    = qlx_server_getset,
+    .tp_flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
     .tp_doc =
         "The dedicated server's own state for the loaded map, as the singleton "
         "minqlxtended.server.\n\n"
@@ -1588,118 +1609,121 @@ static PyTypeObject qlx_server_type = {
         "Raises minqlxtended.EngineStateError if sv could not be resolved.",
 };
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(svs, serverStatic_t, qlx_serverstatic, FIELD, NAME)
 SERVERSTATIC_FIELDS(X)
 #undef X
 
 static PyGetSetDef qlx_serverstatic_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)svs_get_##NAME, QLX_SETTER(KIND, svs, NAME),                           \
+#define X(KIND, FIELD, NAME, OFF, DOC)                           \
+    {#NAME, (getter)svs_get_##NAME, QLX_SETTER(KIND, svs, NAME), \
      QLX_DOC(serverStatic_t, FIELD, DOC), NULL},
     SERVERSTATIC_FIELDS(X)
 #undef X
         {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(serverStatic_t, FIELD) == (OFF),                               \
-                   "serverStatic_t." #FIELD " moved; minqlxtended.server_static." #NAME    \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                                                  \
+    _Static_assert(offsetof(serverStatic_t, FIELD) == (OFF),                            \
+                   "serverStatic_t." #FIELD " moved; minqlxtended.server_static." #NAME \
+                   " reads it. Re-run tools/gen_field_offsets.py.");                    \
     QLX_KIND_ASSERT(KIND, serverStatic_t, FIELD, NAME)
 SERVERSTATIC_FIELDS(X)
 #undef X
 
 static PyTypeObject qlx_serverstatic_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.ServerStatic",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_singleton_repr,
-    .tp_getset                             = qlx_serverstatic_getset,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    .tp_doc   = "The parts of the server that survive a map change, as the singleton "
-                "minqlxtended.server_static.\n\n"
-                "server_static.time is the one clock that keeps counting across a map "
-                "load; level.time restarts.\n\n"
-                "Game thread only, and writable, on the same terms as minqlxtended.level.",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name      = "minqlxtended.ServerStatic",
+    .tp_basicsize = sizeof(qlx_ref_t),
+    .tp_dealloc   = qlx_ref_dealloc,
+    .tp_repr      = qlx_singleton_repr,
+    .tp_getset    = qlx_serverstatic_getset,
+    .tp_flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_doc       = "The parts of the server that survive a map change, as the singleton "
+                    "minqlxtended.server_static.\n\n"
+                    "server_static.time is the one clock that keeps counting across a map "
+                    "load; level.time restarts.\n\n"
+                    "Game thread only, and writable, on the same terms as minqlxtended.level.",
 };
 
 // EntityState and EntityShared
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(ents, entityState_t, qlx_entstate, FIELD, NAME)
 ENTITYSTATE_FIELDS(X)
 #undef X
 
 static PyGetSetDef qlx_entitystate_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)ents_get_##NAME, QLX_SETTER(KIND, ents, NAME),                         \
+#define X(KIND, FIELD, NAME, OFF, DOC)                             \
+    {#NAME, (getter)ents_get_##NAME, QLX_SETTER(KIND, ents, NAME), \
      QLX_DOC(entityState_t, FIELD, DOC), NULL},
     ENTITYSTATE_FIELDS(X)
 #undef X
         {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(entityState_t, FIELD) == (OFF),                                \
-                   "entityState_t." #FIELD " moved; Entity.s." #NAME                       \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                               \
+    _Static_assert(offsetof(entityState_t, FIELD) == (OFF),          \
+                   "entityState_t." #FIELD " moved; Entity.s." #NAME \
+                   " reads it. Re-run tools/gen_field_offsets.py."); \
     QLX_KIND_ASSERT(KIND, entityState_t, FIELD, NAME)
 ENTITYSTATE_FIELDS(X)
 #undef X
 
 static PyTypeObject qlx_entitystate_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.EntityState",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_ref_repr,
-    .tp_getset                             = qlx_entitystate_getset,
-    .tp_richcompare                        = qlx_ref_richcompare,
-    .tp_hash                               = qlx_ref_hash,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    .tp_doc   = "The networked part of an entity, as Entity(n).s.\n\n"
-                "This is what the server sends to clients, so it is a snapshot the engine "
-                "maintains, rather than the entity's own working state. r.current_origin is where "
-                "the entity is; s.origin is where clients were last told it was.",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name        = "minqlxtended.EntityState",
+    .tp_basicsize   = sizeof(qlx_ref_t),
+    .tp_dealloc     = qlx_ref_dealloc,
+    .tp_repr        = qlx_ref_repr,
+    .tp_getset      = qlx_entitystate_getset,
+    .tp_richcompare = qlx_ref_richcompare,
+    .tp_hash        = qlx_ref_hash,
+    .tp_flags       = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_doc         = "The networked part of an entity, as Entity(n).s.\n\n"
+                      "This is what the server sends to clients, so it is a snapshot the engine "
+                      "maintains, rather than the entity's own working state. r.current_origin is where "
+                      "the entity is; s.origin is where clients were last told it was.",
 };
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(entr, entityShared_t, qlx_entshared, FIELD, NAME)
 ENTITYSHARED_FIELDS(X)
 #undef X
 
 static PyGetSetDef qlx_entityshared_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)entr_get_##NAME, QLX_SETTER(KIND, entr, NAME),                         \
+#define X(KIND, FIELD, NAME, OFF, DOC)                             \
+    {#NAME, (getter)entr_get_##NAME, QLX_SETTER(KIND, entr, NAME), \
      QLX_DOC(entityShared_t, FIELD, DOC), NULL},
     ENTITYSHARED_FIELDS(X)
 #undef X
         {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(entityShared_t, FIELD) == (OFF),                               \
-                   "entityShared_t." #FIELD " moved; Entity.r." #NAME                      \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                                \
+    _Static_assert(offsetof(entityShared_t, FIELD) == (OFF),          \
+                   "entityShared_t." #FIELD " moved; Entity.r." #NAME \
+                   " reads it. Re-run tools/gen_field_offsets.py.");  \
     QLX_KIND_ASSERT(KIND, entityShared_t, FIELD, NAME)
 ENTITYSHARED_FIELDS(X)
 #undef X
 
 static PyTypeObject qlx_entityshared_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.EntityShared",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_ref_repr,
-    .tp_getset                             = qlx_entityshared_getset,
-    .tp_richcompare                        = qlx_ref_richcompare,
-    .tp_hash                               = qlx_ref_hash,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    .tp_doc   = "The part of an entity both the server and the game module see, as "
-                "Entity(n).r.\n\n"
-                "sv_flags is the useful one: SVF_BOT is how the engine itself tells a bot "
-                "from a human.",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name        = "minqlxtended.EntityShared",
+    .tp_basicsize   = sizeof(qlx_ref_t),
+    .tp_dealloc     = qlx_ref_dealloc,
+    .tp_repr        = qlx_ref_repr,
+    .tp_getset      = qlx_entityshared_getset,
+    .tp_richcompare = qlx_ref_richcompare,
+    .tp_hash        = qlx_ref_hash,
+    .tp_flags       = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_doc         = "The part of an entity both the server and the game module see, as "
+                      "Entity(n).r.\n\n"
+                      "sv_flags is the useful one: SVF_BOT is how the engine itself tells a bot "
+                      "from a human.",
 };
 
 // Entity
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(ent, gentity_t, qlx_entity, FIELD, NAME)
 ENTITY_FIELDS(X)
 #undef X
@@ -1718,24 +1742,24 @@ static PyObject* ent_get_number(PyObject* self, void* closure) {
 }
 
 static PyGetSetDef qlx_entity_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)ent_get_##NAME, QLX_SETTER(KIND, ent, NAME),                           \
+#define X(KIND, FIELD, NAME, OFF, DOC)                           \
+    {#NAME, (getter)ent_get_##NAME, QLX_SETTER(KIND, ent, NAME), \
      QLX_DOC(gentity_t, FIELD, DOC), NULL},
     ENTITY_FIELDS(X)
 #undef X
 
         {"number", (getter)ent_get_number, NULL, "This entity's index into g_entities.",
          NULL},
-        {"s", (getter)ent_get_s, NULL, "The networked entityState_t.", NULL},
-        {"r", (getter)ent_get_r, NULL, "The shared entityShared_t.", NULL},
-        {"client", (getter)ent_get_client, NULL,
-         "The GameClient for a player entity, or None.", NULL},
-        {NULL}};
+    {"s", (getter)ent_get_s, NULL, "The networked entityState_t.", NULL},
+    {"r", (getter)ent_get_r, NULL, "The shared entityShared_t.", NULL},
+    {"client", (getter)ent_get_client, NULL,
+     "The GameClient for a player entity, or None.", NULL},
+    {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(gentity_t, FIELD) == (OFF),                                    \
-                   "gentity_t." #FIELD " moved; Entity." #NAME                             \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                               \
+    _Static_assert(offsetof(gentity_t, FIELD) == (OFF),              \
+                   "gentity_t." #FIELD " moved; Entity." #NAME       \
+                   " reads it. Re-run tools/gen_field_offsets.py."); \
     QLX_KIND_ASSERT(KIND, gentity_t, FIELD, NAME)
 ENTITY_FIELDS(X)
 #undef X
@@ -1750,7 +1774,7 @@ static PyObject* qlx_entity_new(PyTypeObject* type, PyObject* args, PyObject* kw
 
     /*
      * Bounded by MAX_GENTITIES. level->num_entities is a high-water mark that moves as the
-     * map runs, so bounding against it would make Entity() and entities() disagree.
+     * map runs, so bounding against it would have Entity() and entities() cover different ranges.
      */
     if (number < 0 || number >= MAX_GENTITIES) {
         PyErr_Format(PyExc_ValueError, "entity number %d is out of range (0-%d)", number,
@@ -1762,8 +1786,8 @@ static PyObject* qlx_entity_new(PyTypeObject* type, PyObject* args, PyObject* kw
 }
 
 static PyObject* qlx_entity_repr(PyObject* self) {
-    int number      = ((qlx_ref_t*)self)->index;
-    gentity_t* ent  = qlx_entity(self);
+    int number     = ((qlx_ref_t*)self)->index;
+    gentity_t* ent = qlx_entity(self);
 
     if (!ent) {
         // A __repr__ should never raise.
@@ -1780,15 +1804,16 @@ static PyObject* qlx_entity_repr(PyObject* self) {
 }
 
 static PyTypeObject qlx_entity_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.Entity",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_entity_repr,
-    .tp_getset                             = qlx_entity_getset,
-    .tp_richcompare                        = qlx_ref_richcompare,
-    .tp_hash                               = qlx_ref_hash,
-    .tp_new                                = qlx_entity_new,
-    .tp_flags                              = Py_TPFLAGS_DEFAULT,
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name        = "minqlxtended.Entity",
+    .tp_basicsize   = sizeof(qlx_ref_t),
+    .tp_dealloc     = qlx_ref_dealloc,
+    .tp_repr        = qlx_entity_repr,
+    .tp_getset      = qlx_entity_getset,
+    .tp_richcompare = qlx_ref_richcompare,
+    .tp_hash        = qlx_ref_hash,
+    .tp_new         = qlx_entity_new,
+    .tp_flags       = Py_TPFLAGS_DEFAULT,
     .tp_doc =
         "Entity(number) -- a live view onto one of the game module's entities.\n\n"
         "Reading an attribute dereferences g_entities[number] there and then, and "
@@ -1849,14 +1874,15 @@ static PyObject* qlx_entityiter_next(PyObject* self) {
 }
 
 static PyTypeObject qlx_entityiter_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.EntityIterator",
-    .tp_basicsize                          = sizeof(qlx_entityiter_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_singleton_repr,
-    .tp_iter                               = PyObject_SelfIter,
-    .tp_iternext                           = qlx_entityiter_next,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    .tp_doc   = "Lazy iterator over g_entities, from minqlxtended.entities().",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name      = "minqlxtended.EntityIterator",
+    .tp_basicsize = sizeof(qlx_entityiter_t),
+    .tp_dealloc   = qlx_ref_dealloc,
+    .tp_repr      = qlx_singleton_repr,
+    .tp_iter      = PyObject_SelfIter,
+    .tp_iternext  = qlx_entityiter_next,
+    .tp_flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_doc       = "Lazy iterator over g_entities, from minqlxtended.entities().",
 };
 
 PyObject* PyMinqlxtended_Entities(PyObject* self, PyObject* args, PyObject* kwds) {
@@ -1899,10 +1925,10 @@ PyObject* PyMinqlxtended_Entities(PyObject* self, PyObject* args, PyObject* kwds
         return NULL;
     }
 
-    it->next       = start;
-    it->stop       = stop;
-    it->inuse_only = inuse ? 1 : 0;
-    it->etype      = etype_filter;
+    it->next         = start;
+    it->stop         = stop;
+    it->inuse_only   = inuse ? 1 : 0;
+    it->etype        = etype_filter;
     it->classname[0] = '\0';
     if (classname != NULL) {
         // Truncation is fine: no real classname reaches 63 characters, and a truncated
@@ -1919,90 +1945,95 @@ PyObject* PyMinqlxtended_Entities(PyObject* self, PyObject* args, PyObject* kwds
 
 // Emits the accessors, table, offset asserts and type object for a sub-view. The seven of
 // them are identical bar the names.
+// The .clang-format Macros entry doesn't reach inside a #define, so clang-format would indent
+// .tp_name as if it continued PyVarObject_HEAD_INIT.
+// clang-format off
 #define QLX_DEFINE_VIEW(PREFIX, CTYPE, RESOLVE, FIELDS, TYPEVAR, PYNAME, EXTRA, DOCSTRING) \
     FIELDS(QLX_VIEW_ACCESSOR_##PREFIX)                                                     \
     static PyGetSetDef TYPEVAR##_getset[] = {FIELDS(QLX_VIEW_ROW_##PREFIX) EXTRA{NULL}};   \
     FIELDS(QLX_VIEW_ASSERT_##PREFIX)                                                       \
     static PyTypeObject TYPEVAR = {                                                        \
-        PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended." PYNAME,                   \
-        .tp_basicsize                          = sizeof(qlx_ref_t),                        \
-        .tp_dealloc                            = qlx_ref_dealloc,                          \
-        .tp_repr                               = qlx_ref_repr,                             \
-        .tp_getset                             = TYPEVAR##_getset,                         \
-        .tp_richcompare                        = qlx_ref_richcompare,                      \
-        .tp_hash                               = qlx_ref_hash,                             \
-        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,                \
-        .tp_doc   = DOCSTRING};
+        PyVarObject_HEAD_INIT(NULL, 0)                                                     \
+        .tp_name        = "minqlxtended." PYNAME,                                          \
+        .tp_basicsize   = sizeof(qlx_ref_t),                                               \
+        .tp_dealloc     = qlx_ref_dealloc,                                                 \
+        .tp_repr        = qlx_ref_repr,                                                    \
+        .tp_getset      = TYPEVAR##_getset,                                                \
+        .tp_richcompare = qlx_ref_richcompare,                                             \
+        .tp_hash        = qlx_ref_hash,                                                    \
+        .tp_flags       = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,          \
+        .tp_doc         = DOCSTRING};
+// clang-format on
 
 // One trio of helper macros per view, since the X callback takes no extra arguments.
-#define QLX_VIEW_ACCESSOR_ps(KIND, FIELD, NAME, OFF, DOC)                                  \
+#define QLX_VIEW_ACCESSOR_ps(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(ps, playerState_t, qlx_playerstate, FIELD, NAME)
-#define QLX_VIEW_ROW_ps(KIND, FIELD, NAME, OFF, DOC)                                       \
-    {#NAME, (getter)ps_get_##NAME, QLX_SETTER(KIND, ps, NAME),                             \
+#define QLX_VIEW_ROW_ps(KIND, FIELD, NAME, OFF, DOC)           \
+    {#NAME, (getter)ps_get_##NAME, QLX_SETTER(KIND, ps, NAME), \
      QLX_DOC(playerState_t, FIELD, DOC), NULL},
-#define QLX_VIEW_ASSERT_ps(KIND, FIELD, NAME, OFF, DOC)                                    \
-    _Static_assert(offsetof(playerState_t, FIELD) == (OFF),                                \
-                   "playerState_t." #FIELD " moved; GameClient.ps." #NAME " reads it.");   \
+#define QLX_VIEW_ASSERT_ps(KIND, FIELD, NAME, OFF, DOC)                                  \
+    _Static_assert(offsetof(playerState_t, FIELD) == (OFF),                              \
+                   "playerState_t." #FIELD " moved; GameClient.ps." #NAME " reads it."); \
     QLX_KIND_ASSERT(KIND, playerState_t, FIELD, NAME)
 
-#define QLX_VIEW_ACCESSOR_pers(KIND, FIELD, NAME, OFF, DOC)                                \
+#define QLX_VIEW_ACCESSOR_pers(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(pers, clientPersistant_t, qlx_pers, FIELD, NAME)
-#define QLX_VIEW_ROW_pers(KIND, FIELD, NAME, OFF, DOC)                                     \
-    {#NAME, (getter)pers_get_##NAME, QLX_SETTER(KIND, pers, NAME),                         \
+#define QLX_VIEW_ROW_pers(KIND, FIELD, NAME, OFF, DOC)             \
+    {#NAME, (getter)pers_get_##NAME, QLX_SETTER(KIND, pers, NAME), \
      QLX_DOC(clientPersistant_t, FIELD, DOC), NULL},
-#define QLX_VIEW_ASSERT_pers(KIND, FIELD, NAME, OFF, DOC)                                  \
-    _Static_assert(offsetof(clientPersistant_t, FIELD) == (OFF),                           \
-                   "clientPersistant_t." #FIELD " moved; GameClient.pers." #NAME           \
-                   " reads it.");                                                          \
+#define QLX_VIEW_ASSERT_pers(KIND, FIELD, NAME, OFF, DOC)                        \
+    _Static_assert(offsetof(clientPersistant_t, FIELD) == (OFF),                 \
+                   "clientPersistant_t." #FIELD " moved; GameClient.pers." #NAME \
+                   " reads it.");                                                \
     QLX_KIND_ASSERT(KIND, clientPersistant_t, FIELD, NAME)
 
-#define QLX_VIEW_ACCESSOR_sess(KIND, FIELD, NAME, OFF, DOC)                                \
+#define QLX_VIEW_ACCESSOR_sess(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(sess, clientSession_t, qlx_sess, FIELD, NAME)
-#define QLX_VIEW_ROW_sess(KIND, FIELD, NAME, OFF, DOC)                                     \
-    {#NAME, (getter)sess_get_##NAME, QLX_SETTER(KIND, sess, NAME),                         \
+#define QLX_VIEW_ROW_sess(KIND, FIELD, NAME, OFF, DOC)             \
+    {#NAME, (getter)sess_get_##NAME, QLX_SETTER(KIND, sess, NAME), \
      QLX_DOC(clientSession_t, FIELD, DOC), NULL},
-#define QLX_VIEW_ASSERT_sess(KIND, FIELD, NAME, OFF, DOC)                                  \
-    _Static_assert(offsetof(clientSession_t, FIELD) == (OFF),                              \
-                   "clientSession_t." #FIELD " moved; GameClient.sess." #NAME " reads it.");\
+#define QLX_VIEW_ASSERT_sess(KIND, FIELD, NAME, OFF, DOC)                                    \
+    _Static_assert(offsetof(clientSession_t, FIELD) == (OFF),                                \
+                   "clientSession_t." #FIELD " moved; GameClient.sess." #NAME " reads it."); \
     QLX_KIND_ASSERT(KIND, clientSession_t, FIELD, NAME)
 
-#define QLX_VIEW_ACCESSOR_ts(KIND, FIELD, NAME, OFF, DOC)                                  \
+#define QLX_VIEW_ACCESSOR_ts(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(ts, playerTeamState_t, qlx_teamstate, FIELD, NAME)
-#define QLX_VIEW_ROW_ts(KIND, FIELD, NAME, OFF, DOC)                                       \
-    {#NAME, (getter)ts_get_##NAME, QLX_SETTER(KIND, ts, NAME),                             \
+#define QLX_VIEW_ROW_ts(KIND, FIELD, NAME, OFF, DOC)           \
+    {#NAME, (getter)ts_get_##NAME, QLX_SETTER(KIND, ts, NAME), \
      QLX_DOC(playerTeamState_t, FIELD, DOC), NULL},
-#define QLX_VIEW_ASSERT_ts(KIND, FIELD, NAME, OFF, DOC)                                    \
-    _Static_assert(offsetof(playerTeamState_t, FIELD) == (OFF),                            \
-                   "playerTeamState_t." #FIELD " moved; pers.team_state." #NAME            \
-                   " reads it.");                                                          \
+#define QLX_VIEW_ASSERT_ts(KIND, FIELD, NAME, OFF, DOC)                         \
+    _Static_assert(offsetof(playerTeamState_t, FIELD) == (OFF),                 \
+                   "playerTeamState_t." #FIELD " moved; pers.team_state." #NAME \
+                   " reads it.");                                               \
     QLX_KIND_ASSERT(KIND, playerTeamState_t, FIELD, NAME)
 
-#define QLX_VIEW_ACCESSOR_race(KIND, FIELD, NAME, OFF, DOC)                                \
+#define QLX_VIEW_ACCESSOR_race(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(race, raceInfo_t, qlx_race, FIELD, NAME)
-#define QLX_VIEW_ROW_race(KIND, FIELD, NAME, OFF, DOC)                                     \
-    {#NAME, (getter)race_get_##NAME, QLX_SETTER(KIND, race, NAME),                         \
+#define QLX_VIEW_ROW_race(KIND, FIELD, NAME, OFF, DOC)             \
+    {#NAME, (getter)race_get_##NAME, QLX_SETTER(KIND, race, NAME), \
      QLX_DOC(raceInfo_t, FIELD, DOC), NULL},
-#define QLX_VIEW_ASSERT_race(KIND, FIELD, NAME, OFF, DOC)                                  \
-    _Static_assert(offsetof(raceInfo_t, FIELD) == (OFF),                                   \
-                   "raceInfo_t." #FIELD " moved; GameClient.race." #NAME " reads it.");    \
+#define QLX_VIEW_ASSERT_race(KIND, FIELD, NAME, OFF, DOC)                               \
+    _Static_assert(offsetof(raceInfo_t, FIELD) == (OFF),                                \
+                   "raceInfo_t." #FIELD " moved; GameClient.race." #NAME " reads it."); \
     QLX_KIND_ASSERT(KIND, raceInfo_t, FIELD, NAME)
 
-#define QLX_VIEW_ACCESSOR_xs(KIND, FIELD, NAME, OFF, DOC)                                  \
+#define QLX_VIEW_ACCESSOR_xs(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(xs, expandedStatObj_t, qlx_xstats, FIELD, NAME)
-#define QLX_VIEW_ROW_xs(KIND, FIELD, NAME, OFF, DOC)                                       \
-    {#NAME, (getter)xs_get_##NAME, QLX_SETTER(KIND, xs, NAME),                             \
+#define QLX_VIEW_ROW_xs(KIND, FIELD, NAME, OFF, DOC)           \
+    {#NAME, (getter)xs_get_##NAME, QLX_SETTER(KIND, xs, NAME), \
      QLX_DOC(expandedStatObj_t, FIELD, DOC), NULL},
-#define QLX_VIEW_ASSERT_xs(KIND, FIELD, NAME, OFF, DOC)                                    \
-    _Static_assert(offsetof(expandedStatObj_t, FIELD) == (OFF),                            \
-                   "expandedStatObj_t." #FIELD " moved; expanded_stats." #NAME             \
-                   " reads it.");                                                          \
+#define QLX_VIEW_ASSERT_xs(KIND, FIELD, NAME, OFF, DOC)                        \
+    _Static_assert(offsetof(expandedStatObj_t, FIELD) == (OFF),                \
+                   "expandedStatObj_t." #FIELD " moved; expanded_stats." #NAME \
+                   " reads it.");                                              \
     QLX_KIND_ASSERT(KIND, expandedStatObj_t, FIELD, NAME)
 
 // The sub-object rows the generated tables cannot produce, since the type a field maps to
 // is not derivable from its name. Empty for most views.
 #define QLX_NO_EXTRA_ROWS
-#define QLX_PERS_EXTRA_ROWS                                                                \
-    {"team_state", (getter)pers_get_team_state, NULL,                                      \
+#define QLX_PERS_EXTRA_ROWS                           \
+    {"team_state", (getter)pers_get_team_state, NULL, \
      "Objective statistics: captures, defends, flag returns.", NULL},
 
 QLX_DEFINE_VIEW(ps, playerState_t, qlx_playerstate, PLAYERSTATE_FIELDS, qlx_playerstate_type,
@@ -2047,7 +2078,7 @@ QLX_DEFINE_VIEW(xs, expandedStatObj_t, qlx_xstats, EXPANDEDSTATS_FIELDS,
                 "The per-weapon arrays come back as a Weapons struct sequence, the same "
                 "shape player_expanded_stats() reports them in.")
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(gc, gclient_t, qlx_gclient, FIELD, NAME)
 GAMECLIENT_FIELDS(X)
 #undef X
@@ -2064,24 +2095,24 @@ static PyObject* gc_get_id(PyObject* self, void* closure) {
 }
 
 static PyGetSetDef qlx_gameclient_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)gc_get_##NAME, QLX_SETTER(KIND, gc, NAME),                             \
+#define X(KIND, FIELD, NAME, OFF, DOC)                         \
+    {#NAME, (getter)gc_get_##NAME, QLX_SETTER(KIND, gc, NAME), \
      QLX_DOC(gclient_t, FIELD, DOC), NULL},
     GAMECLIENT_FIELDS(X)
 #undef X
 
         {"id", (getter)gc_get_id, NULL, "This client's id.", NULL},
-        {"ps", (getter)gc_get_ps, NULL, "The playerState_t.", NULL},
-        {"pers", (getter)gc_get_pers, NULL, "What survives a respawn.", NULL},
-        {"sess", (getter)gc_get_sess, NULL, "What survives a map change.", NULL},
-        {"race", (getter)gc_get_race, NULL, "Race gametype state.", NULL},
-        {"expanded_stats", (getter)gc_get_expanded_stats, NULL, "Match statistics.", NULL},
-        {NULL}};
+    {"ps", (getter)gc_get_ps, NULL, "The playerState_t.", NULL},
+    {"pers", (getter)gc_get_pers, NULL, "What survives a respawn.", NULL},
+    {"sess", (getter)gc_get_sess, NULL, "What survives a map change.", NULL},
+    {"race", (getter)gc_get_race, NULL, "Race gametype state.", NULL},
+    {"expanded_stats", (getter)gc_get_expanded_stats, NULL, "Match statistics.", NULL},
+    {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(gclient_t, FIELD) == (OFF),                                    \
-                   "gclient_t." #FIELD " moved; GameClient." #NAME                         \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                               \
+    _Static_assert(offsetof(gclient_t, FIELD) == (OFF),              \
+                   "gclient_t." #FIELD " moved; GameClient." #NAME   \
+                   " reads it. Re-run tools/gen_field_offsets.py."); \
     QLX_KIND_ASSERT(KIND, gclient_t, FIELD, NAME)
 GAMECLIENT_FIELDS(X)
 #undef X
@@ -2127,15 +2158,16 @@ static PyObject* qlx_gameclient_repr(PyObject* self) {
 }
 
 static PyTypeObject qlx_gameclient_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.GameClient",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_gameclient_repr,
-    .tp_getset                             = qlx_gameclient_getset,
-    .tp_richcompare                        = qlx_ref_richcompare,
-    .tp_hash                               = qlx_ref_hash,
-    .tp_new                                = qlx_gameclient_new,
-    .tp_flags                              = Py_TPFLAGS_DEFAULT,
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name        = "minqlxtended.GameClient",
+    .tp_basicsize   = sizeof(qlx_ref_t),
+    .tp_dealloc     = qlx_ref_dealloc,
+    .tp_repr        = qlx_gameclient_repr,
+    .tp_getset      = qlx_gameclient_getset,
+    .tp_richcompare = qlx_ref_richcompare,
+    .tp_hash        = qlx_ref_hash,
+    .tp_new         = qlx_gameclient_new,
+    .tp_flags       = Py_TPFLAGS_DEFAULT,
     .tp_doc =
         "GameClient(client_id) -- a live view onto the game module's state for one "
         "player.\n\n"
@@ -2167,14 +2199,14 @@ static PyObject* ent_get_client(PyObject* self, void* closure) {
 
 // Client and Netchan
 
-#define QLX_VIEW_ACCESSOR_nc(KIND, FIELD, NAME, OFF, DOC)                                  \
+#define QLX_VIEW_ACCESSOR_nc(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(nc, netchan_t, qlx_netchan, FIELD, NAME)
-#define QLX_VIEW_ROW_nc(KIND, FIELD, NAME, OFF, DOC)                                       \
-    {#NAME, (getter)nc_get_##NAME, QLX_SETTER(KIND, nc, NAME),                             \
+#define QLX_VIEW_ROW_nc(KIND, FIELD, NAME, OFF, DOC)           \
+    {#NAME, (getter)nc_get_##NAME, QLX_SETTER(KIND, nc, NAME), \
      QLX_DOC(netchan_t, FIELD, DOC), NULL},
-#define QLX_VIEW_ASSERT_nc(KIND, FIELD, NAME, OFF, DOC)                                    \
-    _Static_assert(offsetof(netchan_t, FIELD) == (OFF),                                    \
-                   "netchan_t." #FIELD " moved; Client.netchan." #NAME " reads it.");      \
+#define QLX_VIEW_ASSERT_nc(KIND, FIELD, NAME, OFF, DOC)                               \
+    _Static_assert(offsetof(netchan_t, FIELD) == (OFF),                               \
+                   "netchan_t." #FIELD " moved; Client.netchan." #NAME " reads it."); \
     QLX_KIND_ASSERT(KIND, netchan_t, FIELD, NAME)
 
 QLX_DEFINE_VIEW(nc, netchan_t, qlx_netchan, NETCHAN_FIELDS, qlx_netchan_type, "Netchan",
@@ -2183,17 +2215,17 @@ QLX_DEFINE_VIEW(nc, netchan_t, qlx_netchan, NETCHAN_FIELDS, qlx_netchan_type, "N
                 "dropped is packet loss since the previous packet. The remote address is "
                 "on Client itself, as .address, .ip and .port.")
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(cl, client_t, qlx_client, FIELD, NAME)
 CLIENT_FIELDS(X)
 #undef X
 
 QLX_GET_SUBOBJ(cl, qlx_netchan_type, netchan)
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(client_t, FIELD) == (OFF),                                     \
-                   "client_t." #FIELD " moved; Client." #NAME                              \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                               \
+    _Static_assert(offsetof(client_t, FIELD) == (OFF),               \
+                   "client_t." #FIELD " moved; Client." #NAME        \
+                   " reads it. Re-run tools/gen_field_offsets.py."); \
     QLX_KIND_ASSERT(KIND, client_t, FIELD, NAME)
 CLIENT_FIELDS(X)
 #undef X
@@ -2260,23 +2292,23 @@ static PyObject* cl_get_id(PyObject* self, void* closure) {
 }
 
 static PyGetSetDef qlx_client_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)cl_get_##NAME, QLX_SETTER(KIND, cl, NAME),                             \
+#define X(KIND, FIELD, NAME, OFF, DOC)                         \
+    {#NAME, (getter)cl_get_##NAME, QLX_SETTER(KIND, cl, NAME), \
      QLX_DOC(client_t, FIELD, DOC), NULL},
     CLIENT_FIELDS(X)
 #undef X
 
         {"id", (getter)cl_get_id, NULL, "This client's id.", NULL},
-        {"netchan", (getter)cl_get_netchan, NULL, "The network channel.", NULL},
-        {"ip", (getter)cl_get_ip, NULL,
-         "The address the client connected from, as a dotted string. Unlike the userinfo "
-         "'ip' key, the client cannot choose this.",
-         NULL},
-        {"port", (getter)cl_get_port, NULL, "The remote port.", NULL},
-        {"address", (getter)cl_get_address, NULL, "ip:port.", NULL},
-        {"address_type", (getter)cl_get_address_type, NULL,
-         "One of the NA_* address types; NA_BOT for a bot.", NULL},
-        {NULL}};
+    {"netchan", (getter)cl_get_netchan, NULL, "The network channel.", NULL},
+    {"ip", (getter)cl_get_ip, NULL,
+     "The address the client connected from, as a dotted string. Unlike the userinfo "
+     "'ip' key, the client cannot choose this.",
+     NULL},
+    {"port", (getter)cl_get_port, NULL, "The remote port.", NULL},
+    {"address", (getter)cl_get_address, NULL, "ip:port.", NULL},
+    {"address_type", (getter)cl_get_address_type, NULL,
+     "One of the NA_* address types; NA_BOT for a bot.", NULL},
+    {NULL}};
 
 static PyObject* qlx_client_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {"client_id", NULL};
@@ -2317,15 +2349,16 @@ static PyObject* qlx_client_repr(PyObject* self) {
 }
 
 static PyTypeObject qlx_client_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.Client",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_client_repr,
-    .tp_getset                             = qlx_client_getset,
-    .tp_richcompare                        = qlx_ref_richcompare,
-    .tp_hash                               = qlx_ref_hash,
-    .tp_new                                = qlx_client_new,
-    .tp_flags                              = Py_TPFLAGS_DEFAULT,
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name        = "minqlxtended.Client",
+    .tp_basicsize   = sizeof(qlx_ref_t),
+    .tp_dealloc     = qlx_ref_dealloc,
+    .tp_repr        = qlx_client_repr,
+    .tp_getset      = qlx_client_getset,
+    .tp_richcompare = qlx_ref_richcompare,
+    .tp_hash        = qlx_ref_hash,
+    .tp_new         = qlx_client_new,
+    .tp_flags       = Py_TPFLAGS_DEFAULT,
     .tp_doc =
         "Client(client_id) -- the server's connection record for one client slot.\n\n"
         "This is the engine's view of a connection, where GameClient is the game "
@@ -2358,7 +2391,7 @@ static gitem_t* qlx_item(PyObject* self) {
     return &bg_itemlist[index];
 }
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(item, gitem_t, qlx_item, FIELD, NAME)
 ITEM_FIELDS(X)
 #undef X
@@ -2369,20 +2402,20 @@ static PyObject* item_get_number(PyObject* self, void* closure) {
 }
 
 static PyGetSetDef qlx_item_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)item_get_##NAME, QLX_SETTER(KIND, item, NAME),                         \
+#define X(KIND, FIELD, NAME, OFF, DOC)                             \
+    {#NAME, (getter)item_get_##NAME, QLX_SETTER(KIND, item, NAME), \
      QLX_DOC(gitem_t, FIELD, DOC), NULL},
     ITEM_FIELDS(X)
 #undef X
         {"number", (getter)item_get_number, NULL,
          "The index into bg_itemlist, which is what spawn_item() and replace_items() take.",
          NULL},
-        {NULL}};
+    {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(gitem_t, FIELD) == (OFF),                                      \
-                   "gitem_t." #FIELD " moved; Item." #NAME                                 \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                               \
+    _Static_assert(offsetof(gitem_t, FIELD) == (OFF),                \
+                   "gitem_t." #FIELD " moved; Item." #NAME           \
+                   " reads it. Re-run tools/gen_field_offsets.py."); \
     QLX_KIND_ASSERT(KIND, gitem_t, FIELD, NAME)
 ITEM_FIELDS(X)
 #undef X
@@ -2406,8 +2439,8 @@ static PyObject* qlx_item_new(PyTypeObject* type, PyObject* args, PyObject* kwds
 }
 
 static PyObject* qlx_item_repr(PyObject* self) {
-    int number     = ((qlx_ref_t*)self)->index;
-    gitem_t* item  = qlx_item(self);
+    int number    = ((qlx_ref_t*)self)->index;
+    gitem_t* item = qlx_item(self);
 
     if (!item) {
         PyErr_Clear();
@@ -2419,21 +2452,22 @@ static PyObject* qlx_item_repr(PyObject* self) {
 }
 
 static PyTypeObject qlx_item_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.Item",
-    .tp_basicsize                          = sizeof(qlx_ref_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_item_repr,
-    .tp_getset                             = qlx_item_getset,
-    .tp_richcompare                        = qlx_ref_richcompare,
-    .tp_hash                               = qlx_ref_hash,
-    .tp_new                                = qlx_item_new,
-    .tp_flags                              = Py_TPFLAGS_DEFAULT,
-    .tp_doc = "Item(number) -- one entry of the game module's item table.\n\n"
-              "Read-only, and not by choice: the table sits in a mapping the loader makes "
-              "read-only once the game module is relocated, so a write faults rather than "
-              "taking effect. It is shared by every entity of that type in any case.\n\n"
-              "The number is the index spawn_item() and replace_items() take, which is "
-              "also what the MODELINDEX_* constants are.",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name        = "minqlxtended.Item",
+    .tp_basicsize   = sizeof(qlx_ref_t),
+    .tp_dealloc     = qlx_ref_dealloc,
+    .tp_repr        = qlx_item_repr,
+    .tp_getset      = qlx_item_getset,
+    .tp_richcompare = qlx_ref_richcompare,
+    .tp_hash        = qlx_ref_hash,
+    .tp_new         = qlx_item_new,
+    .tp_flags       = Py_TPFLAGS_DEFAULT,
+    .tp_doc         = "Item(number) -- one entry of the game module's item table.\n\n"
+                      "Read-only, and not by choice: the table sits in a mapping the loader makes "
+                      "read-only once the game module is relocated, so a write faults rather than "
+                      "taking effect. It is shared by every entity of that type in any case.\n\n"
+                      "The number is the index spawn_item() and replace_items() take, which is "
+                      "also what the MODELINDEX_* constants are.",
 };
 
 typedef struct {
@@ -2457,14 +2491,15 @@ static PyObject* qlx_itemiter_next(PyObject* self) {
 }
 
 static PyTypeObject qlx_itemiter_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.ItemIterator",
-    .tp_basicsize                          = sizeof(qlx_itemiter_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_singleton_repr,
-    .tp_iter                               = PyObject_SelfIter,
-    .tp_iternext                           = qlx_itemiter_next,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    .tp_doc   = "Lazy iterator over bg_itemlist, from minqlxtended.items().",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name      = "minqlxtended.ItemIterator",
+    .tp_basicsize = sizeof(qlx_itemiter_t),
+    .tp_dealloc   = qlx_ref_dealloc,
+    .tp_repr      = qlx_singleton_repr,
+    .tp_iter      = PyObject_SelfIter,
+    .tp_iternext  = qlx_itemiter_next,
+    .tp_flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_doc       = "Lazy iterator over bg_itemlist, from minqlxtended.items().",
 };
 
 PyObject* PyMinqlxtended_Items(PyObject* self, PyObject* args) {
@@ -2524,7 +2559,7 @@ static cvar_t* qlx_cvar(PyObject* self) {
     return wrapper->ptr;
 }
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
+#define X(KIND, FIELD, NAME, OFF, DOC) \
     QLX_GETSET_##KIND(cvar, cvar_t, qlx_cvar, FIELD, NAME)
 CVAR_FIELDS(X)
 #undef X
@@ -2548,7 +2583,7 @@ qboolean qlx_refuse_forced_write(const char* name, int force) {
 }
 
 /*
- * cvar->string is a heap pointer the engine owns and reallocates. Cvar_Set2 also bumps
+ * cvar->string is a heap pointer the engine allocates and reallocates. Cvar_Set2 also bumps
  * modificationCount and propagates CVAR_SERVERINFO / CVAR_SYSTEMINFO changes to clients.
  */
 static int qlx_cvar_set_string(cvar_t* cvar, const char* value, int force) {
@@ -2688,8 +2723,8 @@ static PyMethodDef qlx_cvar_methods[] = {
     {NULL, NULL, 0, NULL}};
 
 static PyGetSetDef qlx_cvar_getset[] = {
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    {#NAME, (getter)cvar_get_##NAME, QLX_SETTER(KIND, cvar, NAME),                         \
+#define X(KIND, FIELD, NAME, OFF, DOC)                             \
+    {#NAME, (getter)cvar_get_##NAME, QLX_SETTER(KIND, cvar, NAME), \
      QLX_DOC(cvar_t, FIELD, DOC), NULL},
     CVAR_FIELDS(X)
 #undef X
@@ -2697,16 +2732,16 @@ static PyGetSetDef qlx_cvar_getset[] = {
          "The value. Writes go through Cvar_Set2, so they propagate and bump the "
          "modification count.",
          NULL},
-        {"value", (getter)cvar_get_value, (setter)cvar_set_value,
-         "The value as a float.", NULL},
-        {"integer", (getter)cvar_get_integer, (setter)cvar_set_integer,
-         "The value as an int.", NULL},
-        {NULL}};
+    {"value", (getter)cvar_get_value, (setter)cvar_set_value,
+     "The value as a float.", NULL},
+    {"integer", (getter)cvar_get_integer, (setter)cvar_set_integer,
+     "The value as an int.", NULL},
+    {NULL}};
 
-#define X(KIND, FIELD, NAME, OFF, DOC)                                                     \
-    _Static_assert(offsetof(cvar_t, FIELD) == (OFF),                                       \
-                   "cvar_t." #FIELD " moved; Cvar." #NAME                                  \
-                   " reads it. Re-run tools/gen_field_offsets.py.");                       \
+#define X(KIND, FIELD, NAME, OFF, DOC)                               \
+    _Static_assert(offsetof(cvar_t, FIELD) == (OFF),                 \
+                   "cvar_t." #FIELD " moved; Cvar." #NAME            \
+                   " reads it. Re-run tools/gen_field_offsets.py."); \
     QLX_KIND_ASSERT(KIND, cvar_t, FIELD, NAME)
 CVAR_FIELDS(X)
 #undef X
@@ -2788,16 +2823,17 @@ static Py_hash_t qlx_cvar_hash(PyObject* self) {
 }
 
 static PyTypeObject qlx_cvar_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.Cvar",
-    .tp_basicsize                          = sizeof(qlx_cvar_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_cvar_repr,
-    .tp_richcompare                        = qlx_cvar_richcompare,
-    .tp_hash                               = qlx_cvar_hash,
-    .tp_methods                            = qlx_cvar_methods,
-    .tp_getset                             = qlx_cvar_getset,
-    .tp_new                                = qlx_cvar_new,
-    .tp_flags                              = Py_TPFLAGS_DEFAULT,
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name        = "minqlxtended.Cvar",
+    .tp_basicsize   = sizeof(qlx_cvar_t),
+    .tp_dealloc     = qlx_ref_dealloc,
+    .tp_repr        = qlx_cvar_repr,
+    .tp_richcompare = qlx_cvar_richcompare,
+    .tp_hash        = qlx_cvar_hash,
+    .tp_methods     = qlx_cvar_methods,
+    .tp_getset      = qlx_cvar_getset,
+    .tp_new         = qlx_cvar_new,
+    .tp_flags       = Py_TPFLAGS_DEFAULT,
     .tp_doc =
         "Cvar(name) -- a console variable, with everything the engine records about "
         "it.\n\n"
@@ -2839,14 +2875,15 @@ static PyObject* qlx_cvariter_next(PyObject* self) {
 }
 
 static PyTypeObject qlx_cvariter_type = {
-    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "minqlxtended.CvarIterator",
-    .tp_basicsize                          = sizeof(qlx_cvariter_t),
-    .tp_dealloc                            = qlx_ref_dealloc,
-    .tp_repr                               = qlx_singleton_repr,
-    .tp_iter                               = PyObject_SelfIter,
-    .tp_iternext                           = qlx_cvariter_next,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    .tp_doc   = "Lazy iterator over the engine's cvar list, from minqlxtended.cvars().",
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name      = "minqlxtended.CvarIterator",
+    .tp_basicsize = sizeof(qlx_cvariter_t),
+    .tp_dealloc   = qlx_ref_dealloc,
+    .tp_repr      = qlx_singleton_repr,
+    .tp_iter      = PyObject_SelfIter,
+    .tp_iternext  = qlx_cvariter_next,
+    .tp_flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_doc       = "Lazy iterator over the engine's cvar list, from minqlxtended.cvars().",
 };
 
 PyObject* PyMinqlxtended_Cvars(PyObject* self, PyObject* args) {
@@ -2920,26 +2957,26 @@ int PyMinqlxtended_AddObjectTypes(PyObject* module) {
     }
 
     PyTypeObject* types[] = {
-        &qlx_intarray_type,      &qlx_roundstate_type,    &qlx_level_type,
-        &qlx_entitystate_type,   &qlx_entityshared_type,  &qlx_entity_type,
-        &qlx_entityiter_type,    &qlx_playerstate_type,   &qlx_teamstate_type,
-        &qlx_persistant_type,    &qlx_session_type,       &qlx_raceinfo_type,
-        &qlx_expandedstats_type, &qlx_gameclient_type,    &qlx_netchan_type,
-        &qlx_client_type,        &qlx_item_type,          &qlx_itemiter_type,
-        &qlx_cvar_type,          &qlx_cvariter_type,      &qlx_server_type,
-        &qlx_serverstatic_type,  &qlx_matchstate_type};
+        &qlx_intarray_type, &qlx_roundstate_type, &qlx_level_type,
+        &qlx_entitystate_type, &qlx_entityshared_type, &qlx_entity_type,
+        &qlx_entityiter_type, &qlx_playerstate_type, &qlx_teamstate_type,
+        &qlx_persistant_type, &qlx_session_type, &qlx_raceinfo_type,
+        &qlx_expandedstats_type, &qlx_gameclient_type, &qlx_netchan_type,
+        &qlx_client_type, &qlx_item_type, &qlx_itemiter_type,
+        &qlx_cvar_type, &qlx_cvariter_type, &qlx_server_type,
+        &qlx_serverstatic_type, &qlx_matchstate_type};
     // Laid out three to a row like types[] above so the pairing can be read off by eye.
     // "PlayerStateView" is not a typo: PlayerState is already the struct sequence that
     // player_state() returns, so the live view of playerState_t needs its own name.
     const char* names[] = {
-        "IntArray",      "RoundStateView", "Level",
-        "EntityState",   "EntityShared",   "Entity",
+        "IntArray", "RoundStateView", "Level",
+        "EntityState", "EntityShared", "Entity",
         "EntityIterator", "PlayerStateView", "TeamState",
-        "Persistant",    "Session",        "RaceInfo",
-        "ExpandedStats", "GameClient",     "Netchan",
-        "Client",        "Item",           "ItemIterator",
-        "Cvar",          "CvarIterator",   "Server",
-        "ServerStatic",  "MatchState"};
+        "Persistant", "Session", "RaceInfo",
+        "ExpandedStats", "GameClient", "Netchan",
+        "Client", "Item", "ItemIterator",
+        "Cvar", "CvarIterator", "Server",
+        "ServerStatic", "MatchState"};
 
     // types[] and names[] are parallel arrays with nothing else tying them together, so a
     // type added to one and not the other reads past the end of names[]. Same guard, and

@@ -17,10 +17,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include <Python.h>
+#include <stdarg.h>
 
+#include "common.h"
 #include "features/profile.h"
 #include "pyminqlxtended.h"
-#include "engine/quake_common.h"
 
 int allow_free_client = -1;
 
@@ -106,7 +107,8 @@ static char* CopyReplacement(char* buf, size_t buf_size, const char* s, Py_ssize
             fit--;
         }
         DebugPrint("WARNING: a %s handler returned %zd bytes, over the %zu-byte limit. "
-                   "Shortening it to %zu.\n", what, len, buf_size - 1, fit);
+                   "Shortening it to %zu.\n",
+                   what, len, buf_size - 1, fit);
         len = (Py_ssize_t)fit;
     }
     memcpy(buf, s, (size_t)len);
@@ -126,7 +128,7 @@ char* ClientCommandDispatcher(int client_id, char* cmd) {
     PROF_END(PROF_GIL_WAIT, t_gil);
     PROF_BEGIN(t_work);
 
-    size_t cmd_len = strlen(cmd);
+    size_t cmd_len       = strlen(cmd);
     PyObject* cmd_string = FromEngine(cmd);
     // A fresh reference, because the identity check below needs cmd_string to outlive the
     // call and CallHandler releases everything it is given.
@@ -172,7 +174,7 @@ char* ServerCommandDispatcher(int client_id, char* cmd) {
     PROF_END(PROF_GIL_WAIT, t_gil);
     PROF_BEGIN(t_work);
 
-    size_t cmd_len = strlen(cmd);
+    size_t cmd_len       = strlen(cmd);
     PyObject* cmd_string = FromEngine(cmd);
     // A fresh reference, because the identity check below needs cmd_string to outlive the
     // call and CallHandler releases everything it is given.
@@ -244,10 +246,10 @@ char* ClientConnectDispatcher(int client_id, int is_bot) {
     // cleared, since a handler that kicks reaches ClientDisconnectDispatcher, and that
     // nested dispatch would drop the permission out from under this one.
     int prev_allow_free_client = allow_free_client;
-    allow_free_client         = client_id;
-    PyObject* argv[]  = {PyLong_FromLong(client_id), Py_NewRef(is_bot ? Py_True : Py_False)};
-    PyObject* result  = CallHandler(&client_connect_handler, argv, 2);
-    allow_free_client = prev_allow_free_client;
+    allow_free_client          = client_id;
+    PyObject* argv[]           = {PyLong_FromLong(client_id), Py_NewRef(is_bot ? Py_True : Py_False)};
+    PyObject* result           = CallHandler(&client_connect_handler, argv, 2);
+    allow_free_client          = prev_allow_free_client;
 
     if (result == NULL) {
         DebugError("CallHandler() returned NULL.\n",
@@ -283,11 +285,8 @@ void ClientDisconnectDispatcher(int client_id, const char* reason) {
     // Saved and restored around the dispatch. See ClientConnectDispatcher.
     int prev_allow_free_client = allow_free_client;
     allow_free_client          = client_id;
-    PyObject* argv[] = {
-        PyLong_FromLong(client_id),
-        FromEngine(reason),
-    };
-    PyObject* result = CallHandler(&client_disconnect_handler, argv, 2);
+    PyObject* argv[]           = {PyLong_FromLong(client_id), FromEngine(reason)};
+    PyObject* result           = CallHandler(&client_disconnect_handler, argv, 2);
     allow_free_client          = prev_allow_free_client;
 
     if (result == NULL) {
@@ -394,10 +393,10 @@ char* SetConfigstringDispatcher(int index, char* value) {
     PROF_END(PROF_GIL_WAIT, t_gil);
     PROF_BEGIN(t_work);
 
-    size_t value_len = strlen(value);
+    size_t value_len       = strlen(value);
     PyObject* value_string = FromEngine(value);
-    PyObject* argv[] = {PyLong_FromLong(index), Py_XNewRef(value_string)};
-    PyObject* result = CallHandler(&set_configstring_handler, argv, 2);
+    PyObject* argv[]       = {PyLong_FromLong(index), Py_XNewRef(value_string)};
+    PyObject* result       = CallHandler(&set_configstring_handler, argv, 2);
 
     if (result == NULL) {
         DebugError("CallHandler() returned NULL.\n",
@@ -463,10 +462,10 @@ char* ConsolePrintDispatcher(char* text) {
     PROF_END(PROF_GIL_WAIT, t_gil);
     PROF_BEGIN(t_work);
 
-    size_t text_len = strlen(text);
+    size_t text_len       = strlen(text);
     PyObject* text_string = FromEngine(text);
-    PyObject* argv[] = {Py_XNewRef(text_string)};
-    PyObject* result = CallHandler(&console_print_handler, argv, 1);
+    PyObject* argv[]      = {Py_XNewRef(text_string)};
+    PyObject* result      = CallHandler(&console_print_handler, argv, 1);
 
     if (result == NULL) {
         DebugError("CallHandler() returned NULL.\n",
@@ -628,6 +627,39 @@ void DemoFlushedDispatcher(int client_id, const char* path, long bytes, int fail
     Py_XDECREF(result);
 
     PROF_END(PROF_DEMO_FLUSHED, t_work);
+    DispatcherRelease(gstate);
+}
+
+// Called from the frame hook and the SV_Shutdown hook, straight after DemoFinishedDispatcher
+// for the same segment. demo_path is that segment's path as demo_finished had it.
+void DemoInputFinishedDispatcher(int client_id, const char* demo_path, const char* path, long bytes,
+                                 uint32_t dropped, int failed) {
+    if (!demo_input_finished_handler) {
+        return; // No registered handler.
+    }
+
+    PROF_BEGIN(t_gil);
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PROF_END(PROF_GIL_WAIT, t_gil);
+    PROF_BEGIN(t_work);
+
+    PyObject* argv[] = {
+        PyLong_FromLong(client_id),
+        FromEngine(demo_path),
+        FromEngine(path),
+        PyLong_FromLong(bytes),
+        PyLong_FromUnsignedLong(dropped),
+        Py_NewRef(failed ? Py_True : Py_False),
+    };
+    PyObject* result = CallHandler(&demo_input_finished_handler, argv, 6);
+
+    if (result == NULL) {
+        DebugError("CallHandler() returned NULL.\n",
+                   __FILE__, __LINE__, __func__);
+    }
+    Py_XDECREF(result);
+
+    PROF_END(PROF_DEMO_INPUT_FINISHED, t_work);
     DispatcherRelease(gstate);
 }
 
@@ -1126,7 +1158,8 @@ int UserinfoDispatcher(int client_id, const char* infostring, char* out, size_t 
             // Silently truncating would hand the engine a different infostring than the
             // handler asked for, so the change is dropped and the original stands.
             DebugPrint("WARNING: a userinfo handler returned %zd bytes, over the %zu-byte "
-                       "limit. Ignoring it.\n", length, out_size - 1);
+                       "limit. Ignoring it.\n",
+                       length, out_size - 1);
         } else {
             memcpy(out, utf8, (size_t)length);
             out[length] = '\0';
@@ -1263,4 +1296,183 @@ int ItemTouchDispatcher(int client_id, int entity_id) {
     PROF_END(PROF_ITEM_TOUCH, t_work);
     DispatcherRelease(gstate);
     return ret;
+}
+
+/*
+ * The body the gated events below share. `format` has a letter per argument: i for an int, d for
+ * a double and s for a string out of the engine. Returns 0 when a handler returned False. An argument that
+ * would not convert leaves the engine to carry on, as an empty slot does.
+ */
+static int GatedDispatch(PyObject** slot, prof_id_t probe, const char* format, ...) {
+    PyObject* argv[10];
+    Py_ssize_t argc = 0;
+    int ret         = 1;
+
+    PROF_BEGIN(t_gil);
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PROF_END(PROF_GIL_WAIT, t_gil);
+    PROF_BEGIN(t_work);
+
+    va_list values;
+    va_start(values, format);
+    for (const char* f = format; *f && argc < (Py_ssize_t)(sizeof(argv) / sizeof(*argv)); f++) {
+        if (*f == 's') {
+            argv[argc++] = FromEngine(va_arg(values, const char*));
+        } else if (*f == 'd') {
+            argv[argc++] = PyFloat_FromDouble(va_arg(values, double));
+        } else {
+            argv[argc++] = PyLong_FromLong(va_arg(values, int));
+        }
+    }
+    va_end(values);
+
+    handler_status_t status;
+    PyObject* result = CallHandlerStatus(slot, argv, argc, &status);
+    if (result == NULL && status != HANDLER_ABSENT) {
+        DebugError("CallHandler() returned NULL.\n",
+                   __FILE__, __LINE__, __func__);
+    } else if (result == Py_False) {
+        ret = 0;
+    }
+    Py_XDECREF(result);
+
+    PROF_END(probe, t_work);
+    DispatcherRelease(gstate);
+    return ret;
+}
+
+void DamageAppliedDispatcher(int target_id, int attacker_id, int health_lost, int armor_lost, int dflags,
+                             int mod) {
+    if (damage_applied_handler) {
+        GatedDispatch(&damage_applied_handler, PROF_DAMAGE_APPLIED, "iiiiii", target_id, attacker_id,
+                      health_lost, armor_lost, dflags, mod);
+    }
+}
+
+void PlayerThinkDispatcher(int client_id, int server_time, const int angles[3], int buttons, int weapon,
+                           int forward, int right, int up) {
+    if (player_think_handler) {
+        GatedDispatch(&player_think_handler, PROF_PLAYER_THINK, "iiiiiiiiii", client_id, server_time,
+                      angles[0], angles[1], angles[2], buttons, weapon, forward, right, up);
+    }
+}
+
+int InactivityWarningDispatcher(int client_id, int seconds) {
+    if (!inactivity_warning_handler) {
+        return 1;
+    }
+    return GatedDispatch(&inactivity_warning_handler, PROF_INACTIVITY_WARNING, "ii", client_id, seconds);
+}
+
+int InactivityKickDispatcher(int client_id) {
+    if (!inactivity_kick_handler) {
+        return 1;
+    }
+    return GatedDispatch(&inactivity_kick_handler, PROF_INACTIVITY_KICK, "i", client_id);
+}
+
+int SpectateChangeDispatcher(int client_id, int previous_id, int target_id) {
+    if (!spectate_change_handler) {
+        return 1;
+    }
+    return GatedDispatch(&spectate_change_handler, PROF_SPECTATE_CHANGE, "iii", client_id, previous_id,
+                         target_id);
+}
+
+int PlayerItemsTossDispatcher(int client_id) {
+    if (!player_items_toss_handler) {
+        return 1;
+    }
+    return GatedDispatch(&player_items_toss_handler, PROF_PLAYER_ITEMS_TOSS, "i", client_id);
+}
+
+void MedalDispatcher(int client_id, const char* medal, int total) {
+    if (medal_handler) {
+        GatedDispatch(&medal_handler, PROF_MEDAL, "isi", client_id, medal, total);
+    }
+}
+
+void FlagStatusDispatcher(int team, int status, int client_id) {
+    if (flag_status_handler) {
+        GatedDispatch(&flag_status_handler, PROF_FLAG_STATUS, "iii", team, status, client_id);
+    }
+}
+
+int RaceStartDispatcher(int client_id) {
+    if (!race_start_handler) {
+        return 1;
+    }
+    return GatedDispatch(&race_start_handler, PROF_RACE_START, "i", client_id);
+}
+
+void RaceCheckpointDispatcher(int client_id, int index, int time_ms, int best_ms) {
+    if (race_checkpoint_handler) {
+        GatedDispatch(&race_checkpoint_handler, PROF_RACE_CHECKPOINT, "iiii", client_id, index, time_ms, best_ms);
+    }
+}
+
+void RaceFinishDispatcher(int client_id, int time_ms) {
+    if (race_finish_handler) {
+        GatedDispatch(&race_finish_handler, PROF_RACE_FINISH, "ii", client_id, time_ms);
+    }
+}
+
+void RaceAbortDispatcher(int client_id) {
+    if (race_abort_handler) {
+        GatedDispatch(&race_abort_handler, PROF_RACE_ABORT, "i", client_id);
+    }
+}
+
+void InputAnomalyDispatcher(int client_id, const char* kind, double value, double limit) {
+    if (input_anomaly_handler) {
+        GatedDispatch(&input_anomaly_handler, PROF_INPUT_ANOMALY, "isdd", client_id, kind, value, limit);
+    }
+}
+
+void GamePauseDispatcher(int caller_id, int seconds) {
+    if (game_pause_handler) {
+        GatedDispatch(&game_pause_handler, PROF_GAME_PAUSE, "ii", caller_id, seconds);
+    }
+}
+
+void GameUnpauseDispatcher(void) {
+    if (game_unpause_handler) {
+        GatedDispatch(&game_unpause_handler, PROF_GAME_UNPAUSE, "");
+    }
+}
+
+void PlayerReadyDispatcher(int client_id, int ready) {
+    if (player_ready_handler) {
+        GatedDispatch(&player_ready_handler, PROF_PLAYER_READY, "ii", client_id, ready);
+    }
+}
+
+void OvertimeDispatcher(int seconds) {
+    if (overtime_handler) {
+        GatedDispatch(&overtime_handler, PROF_OVERTIME, "i", seconds);
+    }
+}
+
+void RespawnDelayDispatcher(int seconds) {
+    if (respawn_delay_handler) {
+        GatedDispatch(&respawn_delay_handler, PROF_RESPAWN_DELAY, "i", seconds);
+    }
+}
+
+void TeamLockDispatcher(int team, int locked) {
+    if (team_lock_handler) {
+        GatedDispatch(&team_lock_handler, PROF_TEAM_LOCK, "ii", team, locked);
+    }
+}
+
+void WorkshopDownloadedDispatcher(const char* item_id, int result) {
+    if (workshop_downloaded_handler) {
+        GatedDispatch(&workshop_downloaded_handler, PROF_WORKSHOP_DOWNLOADED, "si", item_id, result);
+    }
+}
+
+void FrameOverrunDispatcher(double late_ms, int count) {
+    if (frame_overrun_handler) {
+        GatedDispatch(&frame_overrun_handler, PROF_FRAME_OVERRUN, "di", late_ms, count);
+    }
 }

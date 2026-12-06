@@ -31,12 +31,18 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <stdlib.h>
 #include <string.h>
 
+#include "commands.h"
 #include "common.h"
+#include "dllmain.h"
+#include "engine/game.h"
+#include "features/aim_watch.h"
+#include "features/fps.h"
+#include "features/input_watch.h"
 #include "features/profile.h"
-#include "engine/quake_common.h"
 #include "features/reliable.h"
 #include "features/scoreboard.h"
 #include "features/stream.h"
+#include "hooks.h"
 
 // Registered from InitializeStatic, long before InitializeCvars and InitializeVm populate
 // sv_maxclients, g_entities and svs. A `stopfollowing 0` exec'd from a cfg before the first map
@@ -70,10 +76,10 @@ void __cdecl DownloadWorkshopItem(void) { // different to steam_downloadugc as w
 
     // PublishedFileId_t is 64-bit and passed INT_MAX years ago, so atoi wraps every ID
     // published since. strtoull with the end pointer also rejects trailing junk.
-    char*    arg = Cmd_Argv(1);
-    char*    end = NULL;
-    errno        = 0;
-    uint64_t id  = strtoull(arg, &end, 10);
+    char* arg   = Cmd_Argv(1);
+    char* end   = NULL;
+    errno       = 0;
+    uint64_t id = strtoull(arg, &end, 10);
     if (end == arg || *end != '\0' || errno == ERANGE) {
         ENGINE_PRINTF("Usage: %s <workshop_id>\n", Cmd_Argv(0));
         return;
@@ -139,6 +145,43 @@ void __cdecl ProfileCommand(void) {
     }
 }
 
+// Reports the frame rate the server really runs at and what depends on it. See fps.h.
+void __cdecl FpsCommand(void) {
+    if (Cmd_Argc() > 1 && !strcmp(Cmd_Argv(1), "reset")) {
+        Fps_Reset();
+        ENGINE_PRINTF("Counters reset.\n");
+        return;
+    }
+
+    // The engine refuses "set sv_fps" from the console, a config and the command line alike.
+    if (Cmd_Argc() > 1 && !strcmp(Cmd_Argv(1), "set")) {
+        int rate = Cmd_Argc() > 2 ? atoi(Cmd_Argv(2)) : 0;
+        if (rate < 1 || rate > 1000) {
+            ENGINE_PRINTF("Usage: qlx_fps set <rate>, from 1 to 1000. 40, 50, 100, 125, 200, 250, 500 and 1000 "
+                          "run at the rate asked for.\n");
+            return;
+        }
+
+        char value[16];
+        snprintf(value, sizeof(value), "%d", rate);
+        ENGINE_CVAR_SET2("sv_fps", value, qtrue);
+    }
+    Fps_Report();
+}
+
+// Reports what each client's commands say about its frame rate, clock and fov. See
+// input_watch.h.
+void __cdecl InputCommand(void) {
+    if (Cmd_Argc() > 1 && !strcmp(Cmd_Argv(1), "reset")) {
+        InputWatch_Reset();
+        AimWatch_Reset();
+        ENGINE_PRINTF("Counters reset.\n");
+        return;
+    }
+    InputWatch_Report();
+    AimWatch_Report();
+}
+
 // Reports where the POVs are going and what the link has dropped. See stream.h.
 void __cdecl StreamCommand(void) {
     const char* arg = Cmd_Argc() > 1 ? Cmd_Argv(1) : "";
@@ -166,9 +209,10 @@ void __cdecl StreamCommand(void) {
 // and what the guard has had to do about it. See reliable.h.
 void __cdecl ReliableCommand(void) {
     if (Cmd_Argc() > 1 && !strcmp(Cmd_Argv(1), "reset")) {
-        Reliable_Reset();
         // Reliable_Reset is the map-change hook, so it drops whatever is still queued as
-        // well as the counters.
+        // well as the counters. A held configstring update has to reach its client first.
+        Reliable_SendHeld();
+        Reliable_Reset();
         ENGINE_PRINTF("Counters reset, queued commands dropped.\n");
         return;
     }
@@ -259,7 +303,7 @@ void __cdecl PyPrefixCommand(void) {
 // Everything add_console_command() registered. CommandInvoker.handle_input matches on the first
 // word it is given, so the command's own name has to lead.
 void __cdecl PyCommand(void) {
-    char        line[MAX_STRING_CHARS];
+    char line[MAX_STRING_CHARS];
     const char* name = Cmd_Argv(0);
     const char* args = Cmd_Args();
 

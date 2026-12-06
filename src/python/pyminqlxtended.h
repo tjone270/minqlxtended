@@ -29,7 +29,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <Python.h>
 
-#include "engine/quake_common.h"
 
 // Whether initialization worked.
 typedef enum {
@@ -85,6 +84,7 @@ extern PyObject* kamikaze_explode_handler;
 
 extern PyObject* demo_finished_handler;
 extern PyObject* demo_flushed_handler;
+extern PyObject* demo_input_finished_handler;
 extern PyObject* demo_stream_handler;
 
 // Events sourced from the game module.
@@ -125,6 +125,30 @@ extern PyObject* cvar_changed_handler;
  */
 extern PyObject* item_touch_handler;
 
+// Gated, every one. The hooks test the slot before doing any work for the event.
+extern PyObject* damage_applied_handler;
+extern PyObject* player_think_handler;
+extern PyObject* inactivity_warning_handler;
+extern PyObject* inactivity_kick_handler;
+extern PyObject* spectate_change_handler;
+extern PyObject* player_items_toss_handler;
+extern PyObject* medal_handler;
+extern PyObject* flag_status_handler;
+extern PyObject* race_start_handler;
+extern PyObject* race_checkpoint_handler;
+extern PyObject* race_finish_handler;
+extern PyObject* race_abort_handler;
+extern PyObject* input_anomaly_handler;
+extern PyObject* game_pause_handler;
+extern PyObject* game_unpause_handler;
+extern PyObject* player_ready_handler;
+extern PyObject* overtime_handler;
+extern PyObject* respawn_delay_handler;
+extern PyObject* team_lock_handler;
+extern PyObject* workshop_downloaded_handler;
+extern PyObject* frame_overrun_handler;
+extern PyObject* map_entities_handler; // called from features/map_entities.c
+
 // Custom console command handler. These are commands added through Python that can be used
 // from the console or using RCON.
 extern PyObject* custom_command_handler;
@@ -158,6 +182,8 @@ void KamikazeUseDispatcher(int client_id);
 void KamikazeExplodeDispatcher(int client_id, int is_used_on_demand);
 void DemoFinishedDispatcher(int client_id, const char* path, long bytes, int discarded, int failed);
 void DemoFlushedDispatcher(int client_id, const char* path, long bytes, int failed);
+void DemoInputFinishedDispatcher(int client_id, const char* demo_path, const char* path, long bytes,
+                                 uint32_t dropped, int failed);
 void StreamStateDispatcher(int connected, const char* endpoint, const char* error);
 
 /* Events read out of the game module. killer_id is -1 when no client is responsible, mod is a
@@ -224,5 +250,74 @@ void CvarChangedDispatcher(const char* name, const char* old_value, const char* 
  * whether it's a pickup, so most calls aren't. entity_id is the item's own entity. Gated.
  * Returns 0 when a handler cancelled; the touch then never reaches Touch_Item. */
 int ItemTouchDispatcher(int client_id, int entity_id);
+
+/* What a hit took off a player, after G_Damage. Either figure can be zero but one is always set, and
+ * health_lost runs past what the player had left when the hit killed them. Gated; cannot cancel. */
+void DamageAppliedDispatcher(int target_id, int attacker_id, int health_lost, int armor_lost, int dflags,
+                             int mod);
+
+/* One command a client ran, after the game ran it. angles are the raw 16-bit shorts. Gated;
+ * cannot cancel. */
+void PlayerThinkDispatcher(int client_id, int server_time, const int angles[3], int buttons, int weapon,
+                           int forward, int right, int up);
+
+/* The inactivity timer about to warn a player, with `seconds` left, or about to act on them.
+ * Both return 0 when a handler cancelled, and the caller then restarts the timer. Gated. */
+int InactivityWarningDispatcher(int client_id, int seconds);
+int InactivityKickDispatcher(int client_id);
+
+/* Who a spectator is watching has changed. Either id is -1 for no one. Returns 0 when a
+ * handler cancelled; the caller puts the old target back if it still can. Gated. */
+int SpectateChangeDispatcher(int client_id, int previous_id, int target_id);
+
+/* A player about to drop their weapon and powerups, from the TossClientItems hook. Returns 0
+ * when a handler cancelled. Gated. */
+int PlayerItemsTossDispatcher(int client_id);
+
+/* A medal, by the name the game publishes ("EXCELLENT", "IMPRESSIVE"), with the player's new
+ * total of it. Gated; cannot cancel. */
+void MedalDispatcher(int client_id, const char* medal, int total);
+
+/* A flag's state changing. team is whose flag, status a flagStatus_t, client_id the player
+ * behind it or -1. Gated; cannot cancel. */
+void FlagStatusDispatcher(int team, int status, int client_id);
+
+/* A race run, from the rp_touch and ClientSpawn hooks. Times are milliseconds into the run.
+ * RaceStartDispatcher returns 0 when a handler cancelled, and the run then does not start.
+ * best is the player's best time to that checkpoint, 0 for none. All gated. */
+int RaceStartDispatcher(int client_id);
+void RaceCheckpointDispatcher(int client_id, int index, int time_ms, int best_ms);
+void RaceFinishDispatcher(int client_id, int time_ms);
+void RaceAbortDispatcher(int client_id);
+
+/* A client's commands going over one of the qlx_maxClient* limits, from input_watch.c. kind is
+ * "fps", "time" or "fov". Gated; cannot cancel. */
+void InputAnomalyDispatcher(int client_id, const char* kind, double value, double limit);
+
+/* The match pausing and resuming, from the frame poll. caller_id is -1 when the server paused it,
+ * and seconds is 0 for a pause with no end set. Gated; cannot cancel. */
+void GamePauseDispatcher(int caller_id, int seconds);
+void GameUnpauseDispatcher(void);
+
+/* A playing client's ready flag changing during warmup, from the frame poll. Gated; cannot
+ * cancel. */
+void PlayerReadyDispatcher(int client_id, int ready);
+
+/* The game adding `seconds` of overtime to a tied match, and the respawn delay growing after the
+ * time limit under g_suddenDeathRespawn. Both from the frame poll. Gated; cannot cancel. */
+void OvertimeDispatcher(int seconds);
+void RespawnDelayDispatcher(int seconds);
+
+/* Red or blue being locked or unlocked, whoever did it. From the frame poll. Gated; cannot
+ * cancel. */
+void TeamLockDispatcher(int team, int locked);
+
+/* Steam reporting a workshop download as done. item_id is the 64-bit id in decimal. Gated;
+ * cannot cancel. */
+void WorkshopDownloadedDispatcher(const char* item_id, int result);
+
+/* Server frames that started late. late_ms is the worst of the last second and count how many.
+ * Gated; cannot cancel. */
+void FrameOverrunDispatcher(double late_ms, int count);
 
 #endif /* PYMINQLXTENDED_H */

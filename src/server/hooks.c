@@ -25,27 +25,38 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 
 #include <dlfcn.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common.h"
+#include "dllmain.h"
+#include "engine/game.h"
+#include "engine/patterns.h"
+#include "features/aim_watch.h"
 #include "features/console_command.h"
 #include "features/demos.h"
-#include "hook/patches.h"
-#include "maps_parser.h"
-#include "engine/patterns.h"
+#include "features/footsteps.h"
+#include "features/fps.h"
+#include "features/input_watch.h"
+#include "features/player_events.h"
 #include "features/profile.h"
-#include "engine/quake_common.h"
 #include "features/rcon_send.h"
 #include "features/reliable.h"
 #include "features/scoreboard.h"
+#include "features/signals.h"
 #include "features/steam_query_limit.h"
 #include "features/stream.h"
+#include "hook/patches.h"
 #include "hook/simple_hook.h"
+#include "hooks.h"
+#include "maps_parser.h"
 
 #ifndef NOPY
 #include "features/game_events.h"
+#include "features/map_entities.h"
+#include "features/scripted.h"
 #endif
 
 // qagame module.
@@ -58,6 +69,8 @@ void* qagame_dllentry;
 int sv_spawning;
 
 static void SetTag(void);
+static void HookVmSyscalls(void);
+static void** VmSyscallTable(void);
 
 void __cdecl My_Cmd_AddCommand(char* cmd, void* func) {
     if (!common_initialized) {
@@ -65,8 +78,8 @@ void __cdecl My_Cmd_AddCommand(char* cmd, void* func) {
     }
 
 #ifndef NOPY
-    // Every name the engine registers passes through here, which is how console_command()
-    // learns that `devmap` and `map` share a handler. See console_command.h.
+    // Every name the engine registers passes through here, and console_command() learns
+    // from it that `devmap` and `map` share a handler. See console_command.h.
     ConsoleCommand_NoteRegistration(cmd, func);
 #endif
 
@@ -120,21 +133,44 @@ void __cdecl My_G_ShutdownGame(int restart) {
     bg_itemlist = NULL;
     bg_numItems = 0;
 
+#ifndef NOPY
+    Scripted_Clear(); // every entity is about to go
+#endif
+
     G_ShutdownGame(restart);
 }
 
 void __cdecl My_G_InitGame(int levelTime, int randomSeed, int restart) {
+    Fps_BeforeGameInit();
+
+#ifndef NOPY
+    // The game reads the map's entities inside G_InitGame, so plugins get them first.
+    void** syscalls = VmSyscallTable();
+    void** token    = syscalls ? &syscalls[RELOFFSET_SYSCALL_GETENTITYTOKEN / sizeof(void*)] : NULL;
+    MapEntities_Begin(token && InImage((pint)*token) ? token : NULL);
+#endif
+
     G_InitGame(levelTime, randomSeed, restart);
+
+#ifndef NOPY
+    MapEntities_End();
+#endif
+
+    HookVmSyscalls();
 
     if (!cvars_initialized) { // Only called once.
         SetTag();
     }
     InitializeCvars();
 
+    // The engine's crash handlers and CZMQ's SIGTERM handler are both in by the first map.
+    Signals_Init();
+
 #ifndef NOPY
     // Every client is re-seated and level is rebuilt, so the cached round/team state we
     // diff against is stale. A map_restart reaches here without going through SV_SpawnServer.
     GameEvents_Reset();
+    PlayerEvents_Reset();
 
     if (restart) {
         NewGameDispatcher(restart);
@@ -146,6 +182,34 @@ qboolean __cdecl My_Sys_IsLANAddress(netadr_t adr) {
     return qtrue; // the server will always believe that all IPs presented are LAN addresses
 }
 
+// A trigger_hurt hits whoever touches it once per server frame unless it is flagged SLOW.
+// See Fps_NextHit.
+#define HURT_SLOW 16
+
+void __cdecl My_hurt_touch(gentity_t* self, gentity_t* other, trace_t* trace) {
+    int scheduled = self->timestamp;
+
+    hurt_touch(self, other, trace);
+
+    if (self->timestamp != scheduled && !(self->spawnflags & HURT_SLOW)) {
+        self->timestamp = Fps_NextHit(scheduled, level->time, self->timestamp);
+    }
+}
+
+// A target_laser damages what it points at once per think, and thinks every server frame.
+// G_RunThink zeroes nextthink before the call, so when each one was due is kept here.
+static int laser_due[MAX_GENTITIES];
+
+void __cdecl My_target_laser_think(gentity_t* self) {
+    target_laser_think(self);
+
+    long number = self - g_entities;
+    if (number >= 0 && number < MAX_GENTITIES) {
+        laser_due[number] = Fps_NextHit(laser_due[number], level->time, self->nextthink);
+        self->nextthink   = laser_due[number];
+    }
+}
+
 // A query over the limit is reported as handled, so Steam never sees it.
 int __cdecl My_SV_HandleSteamPacket(const netadr_t* from, const msg_t* msg) {
     if (!SteamQueryLimit_Allow(from, msg)) {
@@ -154,6 +218,25 @@ int __cdecl My_SV_HandleSteamPacket(const netadr_t* from, const msg_t* msg) {
 
     return SV_HandleSteamPacket(from, msg);
 }
+
+#ifndef NOPY
+// Steam calls this on the game thread, from the engine's frame. A failed download and one the
+// engine skips are reported as well, with ok unset for the failure.
+void __cdecl My_OnDownloadItemResult(void* self, const void* result) {
+    OnDownloadItemResult(self, result);
+
+    if (workshop_downloaded_handler && result) {
+        uint64_t item;
+        int32_t code;
+        memcpy(&item, (const char*)result + 4, sizeof(item));
+        memcpy(&code, (const char*)result + 12, sizeof(code));
+
+        char id[24];
+        snprintf(id, sizeof(id), "%" PRIu64, item);
+        WorkshopDownloadedDispatcher(id, code);
+    }
+}
+#endif
 
 #ifdef NOPY
 // A nopy build does not hook G_RunFrame, so a segment the writer failed on is reconciled from
@@ -185,6 +268,7 @@ void __cdecl My_SV_SendMessageToClient(msg_t* msg, client_t* client) {
     DrainFinishedDemos();
 #endif
     SV_SendMessageToClient(msg, client);
+    Fps_Sent(client);
 }
 
 // This and the two below sit outside the NOPY guard because demos.c is in both builds: every
@@ -193,11 +277,24 @@ void __cdecl My_SV_SendMessageToClient(msg_t* msg, client_t* client) {
 void __cdecl My_SV_DropClient(client_t* drop, const char* reason) {
     int slot = (int)(drop - svs->clients);
 
+    // The engine drops a slot twice when a bot fails to set up during a restart. The slot is
+    // free or a zombie the second time and there is no one left to report.
+    if (drop->state <= CS_ZOMBIE) {
+        SV_DropClient(drop, reason);
+        return;
+    }
+
 #ifndef NOPY
     ClientDisconnectDispatcher(slot, reason);
     Reliable_ClientGone(slot); // nothing queued for them is worth sending
+    Scoreboard_ClientGone(slot);
+    PlayerEvents_ClientGone(slot);
 #endif
 
+    Fps_ClientGone(slot);
+    InputWatch_ClientGone(slot);
+    Footsteps_ClientGone(slot);
+    AimWatch_ClientGone(slot);
     Demo_ClientDisconnect(slot); // finalise this client's demo, if any
     Stream_ClientDisconnect(slot);
 
@@ -213,7 +310,8 @@ void __cdecl My_SV_SpawnServer(char* server, qboolean killBots) {
     const char* running = ConsoleCommand_Executing();
     if (running && Cbuf_ExecuteText) {
         DebugPrint("WARNING: \"%s\" reloads the game module but ran in place; deferring it. "
-                   "Add it to reload_names in console_command.c.\n", running);
+                   "Add it to reload_names in console_command.c.\n",
+                   running);
         char text[MAX_STRING_CHARS + 1];
         snprintf(text, sizeof(text), "%s\n", running);
         ConsoleCommand_ForgetExecuting();
@@ -230,6 +328,7 @@ void __cdecl My_SV_SpawnServer(char* server, qboolean killBots) {
 
 #ifndef NOPY
     GameEvents_Reset(); // the outgoing map's round, team and intermission state means nothing here
+    PlayerEvents_Reset();
 
     // SV_SpawnServer wipes and repopulates the configstring table through
     // SV_SetConfigstring, so those writes all dispatch before NewGameDispatcher below.
@@ -314,7 +413,17 @@ void __cdecl My_SV_ExecuteClientCommand(client_t* cl, char* s, qboolean clientOK
         }
     }
 
+    // follow, follownext and the rest write who a spectator is watching from inside the game's
+    // ClientCommand, so the change is found by comparing either side of it.
+    spectate_snapshot_t watching = {0};
+    int slot                     = (int)(cl - svs->clients);
+    if (clientOK && cl->gentity && !atomic_load_explicit(&vm_rehooking, memory_order_acquire)) {
+        PlayerEvents_SpectateBefore(slot, &watching);
+    }
+
     SV_ExecuteClientCommand(cl, res, clientOK);
+
+    PlayerEvents_SpectateAfter(slot, &watching);
 }
 
 void __cdecl My_SV_SendServerCommand(client_t* cl, char* fmt, ...) {
@@ -325,10 +434,9 @@ void __cdecl My_SV_SendServerCommand(client_t* cl, char* fmt, ...) {
     vsnprintf((char*)buffer, sizeof(buffer), fmt, argptr);
     va_end(argptr);
 
-    // Undo any scoreboard trim first. The intermission statistics messages run later in the same
-    // SelectScoreboardMessage call and read the same fields, and the dispatch below is plugin
-    // code that would otherwise see the blanked values. Keyed on what the game module sent,
-    // before any handler has rewritten it. qtrue if we are building it again.
+    // Before any handler has rewritten it. A scoreboard has its blanked stats put back here, as
+    // the statistics messages and the dispatch below both read them, and is cut down if the
+    // engine would refuse it. qtrue is a scoreboard built only to be measured.
     if (Scoreboard_FilterCommand(buffer)) {
         return;
     }
@@ -345,7 +453,7 @@ void __cdecl My_SV_SendServerCommand(client_t* cl, char* fmt, ...) {
     }
 
     // Paces bursts that would otherwise cycle commands out of the client's 64-slot
-    // reliable ring and drop everyone. qtrue means it owns the command now.
+    // reliable ring and drop everyone. qtrue means it has taken the command.
     if (Reliable_Intercept(cl, res)) {
         return;
     }
@@ -355,18 +463,7 @@ void __cdecl My_SV_SendServerCommand(client_t* cl, char* fmt, ...) {
 
 // Keeps the top of each team's scoreboard intact on a busy server, where the builder
 // would otherwise drop everyone to the "smscores" stub. See scoreboard.h.
-void __cdecl My_SelectScoreboardMessage(gentity_t* ent) {
-    Scoreboard_BeginTrim(ent);
-    SelectScoreboardMessage(ent);
-    Scoreboard_EndTrim(); // no-op if the command already went out
-
-    // What went out had blanked stats, or was too long for the engine to send. Do it again.
-    if (Scoreboard_TakeRetry()) {
-        Scoreboard_BeginFallback(ent);
-        SelectScoreboardMessage(ent);
-        Scoreboard_EndTrim();
-    }
-}
+void __cdecl My_SelectScoreboardMessage(gentity_t* ent) { Scoreboard_Select(ent); }
 
 void __cdecl My_SV_ClientEnterWorld(client_t* client, usercmd_t* cmd) {
     clientState_t state = client->state; // State before we call real one.
@@ -381,7 +478,7 @@ void __cdecl My_SV_ClientEnterWorld(client_t* client, usercmd_t* cmd) {
 
 void __cdecl My_SV_SetConfigstring(int index, char* value) {
     // Indices 16 and 66X are rewritten every frame, and dispatching them costs about 25%
-    // more CPU on an empty server. Python mirrors this set as _UNDISPATCHED in
+    // more CPU on an empty server. Python keeps the same set as _UNDISPATCHED in
     // _configstring.py, so the cache never holds them; keep the two in step.
     if (index == 16 || (index >= 662 && index < 670)) {
         SV_SetConfigstring(index, value);
@@ -456,11 +553,17 @@ static void DispatchFinishedDemos(void) {
             Demo_AbandonSlot(done.slot, done.gen);
         }
         DemoFinishedDispatcher(done.slot, done.path, done.bytes, done.discarded, done.failed);
+        // Straight after its demo, so a handler can count on having seen demo_finished first.
+        if (done.input) {
+            DemoInputFinishedDispatcher(done.slot, done.path, done.input_path, done.input_bytes,
+                                        done.input_dropped, done.input_failed);
+        }
     }
 
     unsigned dropped = Demo_TakeDroppedCount();
     if (dropped) {
-        DebugPrint("demo: %u completion(s) dropped; a demo_finished or demo_flushed event was missed\n",
+        DebugPrint("demo: %u completion(s) dropped; a demo_finished, demo_input_finished or demo_flushed "
+                   "event was missed\n",
                    dropped);
     }
 }
@@ -504,7 +607,16 @@ static void My_player_die(gentity_t* self, gentity_t* inflictor,
 }
 
 void __cdecl My_ClientSpawn(gentity_t* ent) {
+    // ClientSpawn wipes the race state with the rest of the client, which is where a run ends
+    // when its player dies or changes team.
+    int racing = race_abort_handler && ent && ent->client && ent->client->race.racingActive;
+
     ClientSpawn(ent);
+    PlayerEvents_Spawned((int)(ent - g_entities));
+
+    if (racing) {
+        RaceAbortDispatcher((int)(ent - g_entities));
+    }
 
     // After the real function, so a handler setting weapons is not overridden by it.
     ClientSpawnDispatcher(ent - g_entities);
@@ -539,6 +651,121 @@ void __cdecl My_Touch_Item(gentity_t* ent, gentity_t* other, trace_t* trace) {
 
     if (ent->pickupCount != picked_up_before && ent->item) {
         ItemPickupDispatcher((int)(other - g_entities), ent->item->classname);
+    }
+}
+
+// The one place every player move goes through, with ps.speed freshly worked out from g_speed,
+// haste and the rest. Scaling it here reaches the client too: the speed is in the snapshot, and
+// prediction uses it.
+void __cdecl My_Pmove(pmove_t* pmove) {
+    PlayerEvents_BeforeMove(pmove->ps);
+    Pmove(pmove);
+}
+
+// Race points. One function serves the start, the checkpoints and the finish, telling them
+// apart by which of targetname and target the point has, so what happened is read off the
+// player's race state either side of the call. Only a start can be refused.
+//
+// A player standing in the start point restarts their run once a second. A refused start
+// leaves them with no run, which the game would start on every touch, so a refusal stands
+// for the same second.
+#define RACE_START_REFUSAL_MS 1000
+
+static int race_start_refused[MAX_CLIENTS]; // level.time of the refusal, 0 for none
+
+void __cdecl My_rp_touch(gentity_t* self, gentity_t* other, trace_t* trace) {
+    if ((!race_start_handler && !race_checkpoint_handler && !race_finish_handler) || !self || !other ||
+        !other->client) {
+        rp_touch(self, other, trace);
+        return;
+    }
+
+    int client_id   = (int)(other - g_entities);
+    raceInfo_t* run = &other->client->race;
+    int running     = run->racingActive;
+
+    // The test rp_touch makes before it starts a run. A second touch within a second of starting
+    // is ignored there, so it is ignored here.
+    if (race_start_handler && !self->targetname && level->warmupTime < 1 &&
+        (running != qtrue || other->client->pers.teamState.flagruntime > 999)) {
+        int since = level->time - race_start_refused[client_id];
+        if (race_start_refused[client_id] && since >= 0 && since < RACE_START_REFUSAL_MS) {
+            return;
+        }
+        if (!RaceStartDispatcher(client_id)) {
+            race_start_refused[client_id] = level->time ? level->time : 1;
+            return;
+        }
+        race_start_refused[client_id] = 0;
+        if (!other->inuse || !other->client) {
+            return;
+        }
+        run     = &other->client->race;
+        running = run->racingActive;
+    }
+
+    int checkpoint = run->currentCheckPoint;
+    int best       = (checkpoint >= 0 && checkpoint < 64) ? run->best_race[checkpoint] : 0;
+
+    rp_touch(self, other, trace);
+
+    if (!other->inuse || !other->client) {
+        return;
+    }
+    run = &other->client->race;
+
+    if (running && !run->racingActive && !self->target) {
+        RaceFinishDispatcher(client_id, run->lastTime);
+    } else if (running && run->racingActive && self->targetname && run->currentCheckPoint == checkpoint + 1 &&
+               checkpoint >= 0 && checkpoint < 64) {
+        RaceCheckpointDispatcher(client_id, checkpoint, run->current_race[checkpoint], best);
+    }
+}
+
+// A dying or leaving player's weapon and powerups going onto the floor. A handler that cancels
+// keeps all of it off the floor except a flag, which the game cannot lose: the original still
+// runs, with the weapon and the other powerups hidden from it for the length of the call.
+void __cdecl My_TossClientItems(gentity_t* self) {
+    if (!player_items_toss_handler || !self || !self->client ||
+        PlayerItemsTossDispatcher((int)(self - g_entities)) || !self->client) {
+        TossClientItems(self);
+        return;
+    }
+
+    gclient_t* client = self->client;
+    int weapon        = self->s.weapon;
+    int powerups[PW_NUM_POWERUPS];
+    memcpy(powerups, client->ps.powerups, sizeof(powerups));
+
+    self->s.weapon = WP_NONE;
+    for (int i = PW_QUAD; i < PW_NUM_POWERUPS; i++) {
+        client->ps.powerups[i] = 0;
+    }
+
+    TossClientItems(self);
+
+    self->s.weapon = weapon;
+    for (int i = PW_QUAD; i < PW_NUM_POWERUPS; i++) {
+        client->ps.powerups[i] = powerups[i];
+    }
+}
+
+// Where the game publishes PLAYER_MEDAL to the stats socket, once per medal earned. Only the
+// name it publishes says which medal it was.
+void __cdecl My_AddPlayerMedalStat(gentity_t* ent, const char* medal, int total) {
+    AddPlayerMedalStat(ent, medal, total);
+
+    if (medal_handler && ent && ent->client && medal) {
+        MedalDispatcher((int)(ent - g_entities), medal, total);
+    }
+}
+
+// FLAG_STATUS, the same way: a flag taken, dropped or back at its base.
+void __cdecl My_AddCTFFlagStat(int team, int status, gentity_t* ent) {
+    AddCTFFlagStat(team, status, ent);
+
+    if (flag_status_handler) {
+        FlagStatusDispatcher(team, status, (ent && ent->client) ? (int)(ent - g_entities) : -1);
     }
 }
 
@@ -612,39 +839,6 @@ void __cdecl My_SetTeam(gentity_t* ent, char* s) {
     SetTeam(ent, s);
 }
 
-// Every shot fired, roughly 20 a second per player with the lightning gun, hence the same gate
-// `damage` uses. See weapon_fired_handler. Post-call, so it can't cancel.
-void __cdecl My_FireWeapon(gentity_t* ent) {
-    FireWeapon(ent);
-
-    if (!weapon_fired_handler || !ent || !ent->client) {
-        return;
-    }
-
-    WeaponFiredDispatcher((int)(ent - g_entities), ent->s.weapon);
-}
-
-// Damage. Called for every point the game module applies, to shootable world geometry as well as
-// players, an order of magnitude more often than anything else here, hence both filters below.
-// damage_handler is tested before the pointer arithmetic; keep that order. Post-call, so the
-// victim's health is what they were left with.
-void __cdecl My_G_Damage(gentity_t* targ, gentity_t* inflictor, gentity_t* attacker,
-                         vec3_t dir, vec3_t point, int damage, int dflags, int mod) {
-    G_Damage(targ, inflictor, attacker, dir, point, damage, dflags, mod);
-
-    // Doors and other shootable brushes take damage constantly and aren't what anyone
-    // hooks this for, so players only.
-    if (!damage_handler || !targ || !targ->client) {
-        return;
-    }
-
-    // As with deaths, world damage reports no attacker instead of pointing at the world
-    // entity. A player damaging themselves reports themselves.
-    int attacker_id = (attacker && attacker->client) ? (int)(attacker - g_entities) : -1;
-
-    DamageDispatcher((int)(targ - g_entities), attacker_id, damage, dflags, mod);
-}
-
 void __cdecl My_G_StartKamikaze(gentity_t* ent) {
     int client_id, is_used_on_demand;
 
@@ -675,9 +869,174 @@ void __cdecl My_G_StartKamikaze(gentity_t* ent) {
 }
 #endif
 
+// Every shot fired, roughly 20 a second per player with the lightning gun, hence the same gate
+// `damage` uses. See weapon_fired_handler. Post-call, so it can't cancel. In both builds for the
+// .ucmd_91 results, which take each trace the shot runs.
+void __cdecl My_FireWeapon(gentity_t* ent) {
+    Demo_InputShotBegin(ent, 0);
+    AimWatch_ShotBegin(ent);
+    FireWeapon(ent);
+    AimWatch_ShotEnd();
+    Demo_InputShotEnd();
+
+#ifndef NOPY
+    if (!weapon_fired_handler || !ent || !ent->client) {
+        return;
+    }
+
+    WeaponFiredDispatcher((int)(ent - g_entities), ent->s.weapon);
+#endif
+}
+
+// The gauntlet's trace. ClientThink_real runs it before the move whenever the gauntlet is out and
+// attack is held, and FireWeapon only deals the damage if it found something.
+qboolean __cdecl My_CheckGauntletAttack(gentity_t* ent) {
+    Demo_InputShotBegin(ent, 1);
+    qboolean hit = CheckGauntletAttack(ent);
+    Demo_InputShotEnd();
+    return hit;
+}
+
+// Damage. Called for every point the game module applies, to shootable world geometry as well as
+// players, an order of magnitude more often than anything else here, hence both filters below.
+// damage_handler is tested before the pointer arithmetic; keep that order. Post-call, so the
+// victim's health is what they were left with.
+void __cdecl My_G_Damage(gentity_t* targ, gentity_t* inflictor, gentity_t* attacker,
+                         vec3_t dir, vec3_t point, int damage, int dflags, int mod) {
+#ifndef NOPY
+    // damage_applied reports what the hit took off, which is only known by comparing.
+    int measured = damage_applied_handler && targ && targ->client;
+    int health   = measured ? targ->health : 0;
+    int armor    = measured ? targ->client->ps.stats[STAT_ARMOR] : 0;
+#endif
+
+    demo_damage_t recorded;
+    Demo_InputDamageBegin(&recorded, targ, attacker);
+    AimWatch_Damage(1);
+    G_Damage(targ, inflictor, attacker, dir, point, damage, dflags, mod);
+    AimWatch_Damage(0);
+    Demo_InputDamageEnd(&recorded, targ, inflictor, attacker, dflags, mod);
+
+#ifndef NOPY
+    // Doors and other shootable brushes take damage constantly and aren't what anyone
+    // hooks this for, so players only.
+    if ((!damage_handler && !measured) || !targ || !targ->client) {
+        return;
+    }
+
+    // As with deaths, world damage reports no attacker instead of pointing at the world
+    // entity. A player damaging themselves reports themselves.
+    int target_id   = (int)(targ - g_entities);
+    int attacker_id = (attacker && attacker->client) ? (int)(attacker - g_entities) : -1;
+
+    if (damage_handler) {
+        DamageDispatcher(target_id, attacker_id, damage, dflags, mod);
+    }
+
+    if (measured && targ->client) {
+        int health_lost = health - targ->health;
+        int armor_lost  = armor - targ->client->ps.stats[STAT_ARMOR];
+        if (health_lost || armor_lost) {
+            DamageAppliedDispatcher(target_id, attacker_id, health_lost, armor_lost, dflags, mod);
+        }
+    }
+#endif
+}
+
+// The engine's game syscall table, which every trace and link qagame makes goes through.
+static trap_Trace_ptr trap_Trace_real;
+static trap_Trace_ptr trap_TraceCapsule_real;
+static trap_LinkEntity_ptr trap_LinkEntity_real;
+
+static void __cdecl My_trap_Trace(trace_t* results, const vec3_t start, const vec3_t mins,
+                                  const vec3_t maxs, const vec3_t end, int passEntityNum, int contentmask) {
+    trap_Trace_real(results, start, mins, maxs, end, passEntityNum, contentmask);
+    Demo_InputTrace(results, start, mins, maxs, end, 0);
+    AimWatch_Trace(results, start);
+}
+
+static void __cdecl My_trap_TraceCapsule(trace_t* results, const vec3_t start, const vec3_t mins,
+                                         const vec3_t maxs, const vec3_t end, int passEntityNum, int contentmask) {
+    trap_TraceCapsule_real(results, start, mins, maxs, end, passEntityNum, contentmask);
+    Demo_InputTrace(results, start, mins, maxs, end, 1);
+    AimWatch_Trace(results, start);
+}
+
+// The engine's trace for our own code. It goes round the recorder's tap, so an input recording
+// holds only what the game module traced. Returns 0 when the syscall table was not found.
+int Game_Trace(trace_t* results, const vec3_t start, const vec3_t mins, const vec3_t maxs, const vec3_t end,
+               int passEntityNum, int contentmask) {
+    if (!trap_Trace_real) {
+        return 0;
+    }
+    trap_Trace_real(results, start, mins, maxs, end, passEntityNum, contentmask);
+    return 1;
+}
+
+static void __cdecl My_trap_LinkEntity(gentity_t* ent) {
+    Demo_InputLink(ent);
+    AimWatch_Link(ent);
+    trap_LinkEntity_real(ent);
+}
+
+// The engine's table of game syscalls, or NULL when it isn't where it should be. dllEntry stored
+// its address in a qagame global, through the displacement read here.
+static void** VmSyscallTable(void) {
+    pint holder  = *(int32_t*)OFFSET_RELP_SYSCALL + OFFSET_RELP_SYSCALL + 4;
+    void** table = InVm(holder) ? *(void***)holder : NULL;
+    if (!table || !InImage((pint)table) || !InImage((pint)table + RELOFFSET_SYSCALL_GETENTITYTOKEN)) {
+        return NULL;
+    }
+    return table;
+}
+
+// The table is the engine's and outlives every qagame, so an entry already pointing at us was
+// swapped on an earlier load and keeps the original we saved then.
+static void HookVmSyscalls(void) {
+    static const struct {
+        int offset;
+        void* mine;
+        void** real;
+    } swaps[] = {
+        {RELOFFSET_SYSCALL_TRACE, (void*)My_trap_Trace, (void**)&trap_Trace_real},
+        {RELOFFSET_SYSCALL_TRACECAPSULE, (void*)My_trap_TraceCapsule, (void**)&trap_TraceCapsule_real},
+        {RELOFFSET_SYSCALL_LINKENTITY, (void*)My_trap_LinkEntity, (void**)&trap_LinkEntity_real},
+    };
+
+    void** table = VmSyscallTable();
+    int ok       = table != NULL;
+    for (size_t i = 0; ok && i < sizeof(swaps) / sizeof(swaps[0]); i++) {
+        void* entry = table[swaps[i].offset / sizeof(void*)];
+        ok          = entry == swaps[i].mine || InImage((pint)entry);
+    }
+    if (!ok) {
+        DebugPrint("WARNING: the game syscall table is not where it should be. Input recording "
+                   "with results will record commands only.\n");
+        Demo_InputResultsAvailable(0);
+        return;
+    }
+
+    for (size_t i = 0; i < sizeof(swaps) / sizeof(swaps[0]); i++) {
+        void** entry = &table[swaps[i].offset / sizeof(void*)];
+        if (*entry != swaps[i].mine) {
+            *swaps[i].real = *entry;
+            *entry         = swaps[i].mine;
+        }
+    }
+    Demo_InputResultsAvailable(1);
+}
+
 void __cdecl My_G_RunFrame(int time) {
     // Dropping frames is probably not a good idea, so we don't allow cancelling.
     PROF_BEGIN(t_frame);
+
+    // Outside the spawn check. A quit queued mid-spawn runs once the spawn is done.
+    Signals_Frame();
+    InputWatch_Frame();
+
+#ifndef NOPY
+    GameEvents_FrameStart(sv_spawning);
+#endif
 
     if (!sv_spawning) {
 #ifndef NOPY
@@ -685,6 +1044,7 @@ void __cdecl My_G_RunFrame(int time) {
         // partway through this one, and the reliable ring drains at a steady rate.
         ConsoleCommand_Drain();
         Reliable_Flush();
+        Scoreboard_Frame();
 
         // Skips the frame hooks while the game is uninitialised. FrameDispatcher probes
         // itself, so its figure leaves out the GIL wait as the other event probes do.
@@ -706,18 +1066,95 @@ void __cdecl My_G_RunFrame(int time) {
     }
 
     G_RunFrame(time);
+    Footsteps_Frame();
+    AimWatch_Frame();
 
 #ifndef NOPY
     // After the engine's frame, so round transitions and team changes made during it are
     // visible on the same frame they happen instead of one late.
     if (!sv_spawning) {
         GameEvents_Frame();
+        Scripted_Frame();
     }
 #endif
 
     // The engine's own frame is in here too, so this is what we measure the other probes
     // against. It isn't an overhead figure of its own.
     PROF_END(PROF_FRAME_TOTAL, t_frame);
+}
+
+// Every usercmd the server runs comes through here, once. SV_UserMove has already thrown away
+// the copies a client resends, and SV_ClientThink has just stored this one as lastUsercmd. Bots
+// come through too, from trap_SV_BotUserCommand. Outside the NOPY guard, like the demo tap.
+void __cdecl My_G_ClientThink(int clientNum) {
+#ifndef NOPY
+    // Ahead of the capture, so whatever a handler changes is in the state the recording starts
+    // from. Bots still think while the game module is shutting down, after g_entities is gone.
+    spectate_snapshot_t watching = {0};
+    int dispatching              = !atomic_load_explicit(&vm_rehooking, memory_order_acquire);
+    if (dispatching) {
+        PlayerEvents_BeforeThink(clientNum, &watching);
+    }
+#endif
+
+    input_anomaly_t anomaly;
+    int over = InputWatch_Command(clientNum, &anomaly);
+#ifndef NOPY
+    if (over && dispatching) {
+        InputAnomalyDispatcher(clientNum, InputWatch_KindName(anomaly.kind), anomaly.value, anomaly.limit);
+    }
+#else
+    (void)over;
+#endif
+
+    int results = Demo_InputCapture(clientNum);
+    G_ClientThink(clientNum);
+    Footsteps_AfterThink(clientNum);
+    AimWatch_AfterThink(clientNum);
+    if (results) {
+        Demo_InputResult(clientNum);
+    }
+
+#ifndef NOPY
+    if (dispatching) {
+        PlayerEvents_AfterThink(clientNum, &watching);
+    }
+#endif
+}
+
+// The messages SV_Frame shuts the server down with before it starts the map again in the same
+// process. SV_Shutdown frees the client array without dropping anyone, so Steam is never told
+// the bots left and the server browser goes on listing them beside the ones that rejoin.
+static const char* const restart_messages[] = {
+    "Restarting idle server",
+    "Restarting server due to time wrapping",
+    "Restarting server due to numSnapshotEntities wrapping",
+};
+
+// qlx_dropBotsOnRestart 0 leaves the bots to the engine.
+static void DropBotsBeforeRestart(const char* finalmsg) {
+    int restarting = 0;
+    for (size_t i = 0; finalmsg && i < sizeof(restart_messages) / sizeof(restart_messages[0]); i++) {
+        restarting |= !strcmp(finalmsg, restart_messages[i]);
+    }
+
+    cvar_t* enabled = Cvar_FindVar("qlx_dropBotsOnRestart");
+    if (!restarting || (enabled && !enabled->integer) || !svs || !svs->clients || !sv_maxclients) {
+        return;
+    }
+
+    int dropped = 0;
+    for (int i = 0; i < sv_maxclients->integer; i++) {
+        client_t* cl = &svs->clients[i];
+        if (cl->state < CS_CONNECTED || !cl->gentity || !(cl->gentity->r.svFlags & SVF_BOT)) {
+            continue;
+        }
+        My_SV_DropClient(cl, finalmsg);
+        dropped++;
+    }
+    if (dropped) {
+        DebugPrint("Dropped %d bot(s) ahead of a restart: %s\n", dropped, finalmsg);
+    }
 }
 
 // The server going away: `quit`, `killserver` and sv_killserver, Com_Error, and SV_Frame's
@@ -734,7 +1171,8 @@ void __cdecl My_SV_Shutdown(char* finalmsg) {
     const char* running = ConsoleCommand_Executing();
     if (running && Cbuf_ExecuteText) {
         DebugPrint("WARNING: \"%s\" shuts the server down but ran in place; deferring it. "
-                   "Add it to reload_names in console_command.c.\n", running);
+                   "Add it to reload_names in console_command.c.\n",
+                   running);
         char text[MAX_STRING_CHARS + 1];
         snprintf(text, sizeof(text), "%s\n", running);
         ConsoleCommand_ForgetExecuting();
@@ -742,6 +1180,8 @@ void __cdecl My_SV_Shutdown(char* finalmsg) {
         return;
     }
 #endif
+
+    DropBotsBeforeRestart(finalmsg);
 
     // Below the deferral, which returns with the server still up. From here it is going away, so
     // anything a longjmp left standing is stale: a spawn depth, and whatever we were part-way
@@ -798,6 +1238,15 @@ void HookStatic(void) {
             DebugPrint("ERROR: Failed to hook SV_HandleSteamPacket: %d\n", res);
         }
     }
+
+#ifndef NOPY
+    if (OnDownloadItemResult != NULL) {
+        res = Hook((void*)OnDownloadItemResult, My_OnDownloadItemResult, (void*)&OnDownloadItemResult);
+        if (res) {
+            DebugPrint("ERROR: Failed to hook OnDownloadItemResult: %d\n", res);
+        }
+    }
+#endif
 
     res = Hook((void*)SV_SendMessageToClient, My_SV_SendMessageToClient, (void*)&SV_SendMessageToClient);
     if (res) {
@@ -896,8 +1345,8 @@ void HookVm(void) {
 
     // The displacement comes out of vmMain's prologue and the slots below are stored through, so
     // a prologue that changed shape would put the table on arbitrary memory.
-    // RELOFFSET_VM_CALL_INITGAME is the higher of the two slots.
-    if (!InVm(vm_call_table) || !InVm(vm_call_table + RELOFFSET_VM_CALL_INITGAME)) {
+    // RELOFFSET_VM_CALL_CLIENTTHINK is the highest slot we write.
+    if (!InVm(vm_call_table) || !InVm(vm_call_table + RELOFFSET_VM_CALL_CLIENTTHINK)) {
         DebugPrint("ERROR: The VM call table landed outside qagame.\nExiting.\n");
         exit(1);
     }
@@ -915,47 +1364,78 @@ void HookVm(void) {
     G_RunFrame                                            = *(G_RunFrame_ptr*)(vm_call_table + RELOFFSET_VM_CALL_RUNFRAME);
     *(void**)(vm_call_table + RELOFFSET_VM_CALL_RUNFRAME) = My_G_RunFrame;
 
-#ifndef NOPY
+    G_ClientThink                                            = *(G_ClientThink_ptr*)(vm_call_table + RELOFFSET_VM_CALL_CLIENTTHINK);
+    *(void**)(vm_call_table + RELOFFSET_VM_CALL_CLIENTTHINK) = My_G_ClientThink;
+
     // `count` must equal the number of SUCCESSFUL Hook() calls: Hook advances the trampoline
     // allocator only on success, and seek_hook_slot(-count) below rewinds by that many. The
     // unconditional count++ is safe because a failure sets `failed` and exits before the rewind.
     // A tolerated failure must count++ in its success branch instead.
-#define HOOK_VM(x)                                                 \
-    res = Hook((void*)x, My_##x, (void*)&x);                       \
-    if (res) {                                                     \
-        DebugPrint("ERROR: Failed to hook " #x ": %d\n", res);     \
-        failed = 1;                                                \
-    }                                                              \
+#define HOOK_VM(x)                                             \
+    res = Hook((void*)x, My_##x, (void*)&x);                   \
+    if (res) {                                                 \
+        DebugPrint("ERROR: Failed to hook " #x ": %d\n", res); \
+        failed = 1;                                            \
+    }                                                          \
     count++
 
     int res, failed = 0, count = 0;
 
+    // Both builds: the .ucmd_91 results take every shot and every point of damage.
+    HOOK_VM(G_Damage);
+    HOOK_VM(FireWeapon);
+
+#ifndef NOPY
     HOOK_VM(ClientConnect);
     HOOK_VM(G_StartKamikaze);
     HOOK_VM(ClientSpawn);
     HOOK_VM(Touch_Item);
-    HOOK_VM(G_Damage);
     HOOK_VM(player_die);
     HOOK_VM(Cmd_CallVote_f);
     HOOK_VM(G_Say);
     HOOK_VM(SetTeam);
-    HOOK_VM(FireWeapon);
+#endif
 
 #undef HOOK_VM
 
     /*
-     * The only tolerated failure, so the only conditional count++. Cmd_CallVote_f above is
-     * never NULLed on failure either, since vote_clientkick_fix needs Cmd_CallVote_f_addr.
+     * The tolerated failures, so the only conditional count++. Cmd_CallVote_f above is never
+     * NULLed on failure either, since vote_clientkick_fix needs Cmd_CallVote_f_addr.
      */
-    if (SelectScoreboardMessage) {
-        res = Hook((void*)SelectScoreboardMessage, My_SelectScoreboardMessage, (void*)&SelectScoreboardMessage);
+    if (CheckGauntletAttack) {
+        res = Hook((void*)CheckGauntletAttack, My_CheckGauntletAttack, (void*)&CheckGauntletAttack);
         if (res) {
-            DebugPrint("WARNING: Failed to hook SelectScoreboardMessage: %d. Skipping it...\n", res);
-            SelectScoreboardMessage = NULL;
+            DebugPrint("WARNING: Failed to hook CheckGauntletAttack: %d. Skipping it...\n", res);
+            CheckGauntletAttack = NULL;
         } else {
             count++;
         }
     }
+
+#define HOOK_VM_TOLERATED(x)                                                         \
+    if (x) {                                                                         \
+        res = Hook((void*)x, My_##x, (void*)&x);                                     \
+        if (res) {                                                                   \
+            DebugPrint("WARNING: Failed to hook " #x ": %d. Skipping it...\n", res); \
+            x = NULL;                                                                \
+        } else {                                                                     \
+            count++;                                                                 \
+        }                                                                            \
+    }
+
+    HOOK_VM_TOLERATED(hurt_touch);
+    HOOK_VM_TOLERATED(target_laser_think);
+
+#ifndef NOPY
+    HOOK_VM_TOLERATED(SelectScoreboardMessage);
+    HOOK_VM_TOLERATED(TossClientItems);
+    HOOK_VM_TOLERATED(Pmove);
+    HOOK_VM_TOLERATED(rp_touch);
+    HOOK_VM_TOLERATED(AddPlayerMedalStat);
+    HOOK_VM_TOLERATED(AddCTFFlagStat);
+#endif
+
+#undef HOOK_VM_TOLERATED
 
     if (failed) {
         DebugPrint("Exiting.\n");
@@ -966,7 +1446,6 @@ void HookVm(void) {
         DebugPrint("ERROR: Failed to rewind hook slot\nExiting.\n");
         exit(1);
     }
-#endif
 }
 
 

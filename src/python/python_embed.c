@@ -18,6 +18,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <Python.h>
 #include <errno.h>
+#include <math.h>
 #include <patchlevel.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,14 +29,20 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <sys/stat.h>
 
 #include "common.h"
-#include "democut/democut.h"
-#include "engine/quake_common.h"
+#include "engine/game.h"
+#include "features/aim_watch.h"
 #include "features/console_command.h"
+#include "features/demo_cut.h"
 #include "features/demos.h"
+#include "features/input_watch.h"
+#include "features/player_events.h"
 #include "features/reliable.h"
 #include "features/stream.h"
 #include "pyminqlxtended.h"
 #include "python_objects.h"
+#include "server/commands.h"
+#include "server/dllmain.h"
+#include "server/hooks.h"
 
 PyObject* client_command_handler    = NULL;
 PyObject* server_command_handler    = NULL;
@@ -54,32 +61,55 @@ PyObject* client_spawn_handler      = NULL;
 PyObject* kamikaze_use_handler     = NULL;
 PyObject* kamikaze_explode_handler = NULL;
 
-PyObject* demo_finished_handler = NULL;
-PyObject* demo_flushed_handler  = NULL;
-PyObject* demo_stream_handler   = NULL;
+PyObject* demo_finished_handler       = NULL;
+PyObject* demo_flushed_handler        = NULL;
+PyObject* demo_input_finished_handler = NULL;
+PyObject* demo_stream_handler         = NULL;
 
-PyObject* player_death_handler = NULL;
-PyObject* round_countdown_handler = NULL;
-PyObject* round_start_handler     = NULL;
-PyObject* round_end_handler       = NULL;
-PyObject* game_countdown_handler  = NULL;
-PyObject* game_start_handler      = NULL;
-PyObject* game_end_handler        = NULL;
-PyObject* team_switch_handler  = NULL;
-PyObject* item_pickup_handler  = NULL;
-PyObject* vote_called_handler  = NULL;
-PyObject* vote_started_handler = NULL;
-PyObject* vote_ended_handler   = NULL;
-PyObject* objective_handler    = NULL;
-PyObject* chat_handler         = NULL;
+PyObject* player_death_handler        = NULL;
+PyObject* round_countdown_handler     = NULL;
+PyObject* round_start_handler         = NULL;
+PyObject* round_end_handler           = NULL;
+PyObject* game_countdown_handler      = NULL;
+PyObject* game_start_handler          = NULL;
+PyObject* game_end_handler            = NULL;
+PyObject* team_switch_handler         = NULL;
+PyObject* item_pickup_handler         = NULL;
+PyObject* vote_called_handler         = NULL;
+PyObject* vote_started_handler        = NULL;
+PyObject* vote_ended_handler          = NULL;
+PyObject* objective_handler           = NULL;
+PyObject* chat_handler                = NULL;
 PyObject* team_switch_attempt_handler = NULL;
-PyObject* userinfo_handler     = NULL;
-PyObject* weapon_fired_handler = NULL;
+PyObject* userinfo_handler            = NULL;
+PyObject* weapon_fired_handler        = NULL;
 
 // Gated: armed by Python only while something is hooking the event. See pyminqlxtended.h.
-PyObject* damage_handler       = NULL;
-PyObject* cvar_changed_handler = NULL;
-PyObject* item_touch_handler   = NULL;
+PyObject* damage_handler              = NULL;
+PyObject* cvar_changed_handler        = NULL;
+PyObject* item_touch_handler          = NULL;
+PyObject* damage_applied_handler      = NULL;
+PyObject* player_think_handler        = NULL;
+PyObject* inactivity_warning_handler  = NULL;
+PyObject* inactivity_kick_handler     = NULL;
+PyObject* spectate_change_handler     = NULL;
+PyObject* player_items_toss_handler   = NULL;
+PyObject* medal_handler               = NULL;
+PyObject* flag_status_handler         = NULL;
+PyObject* race_start_handler          = NULL;
+PyObject* race_checkpoint_handler     = NULL;
+PyObject* race_finish_handler         = NULL;
+PyObject* race_abort_handler          = NULL;
+PyObject* input_anomaly_handler       = NULL;
+PyObject* game_pause_handler          = NULL;
+PyObject* game_unpause_handler        = NULL;
+PyObject* player_ready_handler        = NULL;
+PyObject* overtime_handler            = NULL;
+PyObject* respawn_delay_handler       = NULL;
+PyObject* team_lock_handler           = NULL;
+PyObject* workshop_downloaded_handler = NULL;
+PyObject* frame_overrun_handler       = NULL;
+PyObject* map_entities_handler        = NULL;
 
 static int initialized = 0;
 
@@ -121,6 +151,7 @@ static handler_t handlers[] = {
 
     {"demo_finished", &demo_finished_handler},
     {"demo_flushed", &demo_flushed_handler},
+    {"demo_input_finished", &demo_input_finished_handler},
     {"demo_stream", &demo_stream_handler},
 
     {"player_death", &player_death_handler},
@@ -144,6 +175,28 @@ static handler_t handlers[] = {
     {"damage", &damage_handler},
     {"cvar_changed", &cvar_changed_handler},
     {"item_touch", &item_touch_handler},
+    {"damage_applied", &damage_applied_handler},
+    {"player_think", &player_think_handler},
+    {"inactivity_warning", &inactivity_warning_handler},
+    {"inactivity_kick", &inactivity_kick_handler},
+    {"spectate_change", &spectate_change_handler},
+    {"player_items_toss", &player_items_toss_handler},
+    {"medal", &medal_handler},
+    {"flag_status", &flag_status_handler},
+    {"race_start", &race_start_handler},
+    {"race_checkpoint", &race_checkpoint_handler},
+    {"race_finish", &race_finish_handler},
+    {"race_abort", &race_abort_handler},
+    {"input_anomaly", &input_anomaly_handler},
+    {"game_pause", &game_pause_handler},
+    {"game_unpause", &game_unpause_handler},
+    {"player_ready", &player_ready_handler},
+    {"overtime", &overtime_handler},
+    {"respawn_delay", &respawn_delay_handler},
+    {"team_lock", &team_lock_handler},
+    {"workshop_downloaded", &workshop_downloaded_handler},
+    {"frame_overrun", &frame_overrun_handler},
+    {"map_entities", &map_entities_handler},
 
     {NULL, NULL}};
 
@@ -311,7 +364,7 @@ static PyStructSequence_Desc demo_status_desc = {
     demo_status_fields,
     (sizeof(demo_status_fields) / sizeof(PyStructSequence_Field)) - 1};
 
-// demo_scan and demo_index, from democut's demo_scan_t.
+// demo_scan and demo_index, from demo_cut.h's demo_cut_scan_t.
 static PyTypeObject demo_scan_type = {0};
 
 static PyStructSequence_Field demo_scan_fields[] = {
@@ -378,6 +431,77 @@ static PyStructSequence_Desc stream_slot_desc = {
     "The live-streaming state of one client slot.",
     stream_slot_fields,
     (sizeof(stream_slot_fields) / sizeof(PyStructSequence_Field)) - 1};
+
+// What trace() found.
+static PyTypeObject trace_result_type = {0};
+
+static PyStructSequence_Field trace_result_fields[] = {
+    {"fraction", "How far along the line the trace got before it hit something, 1.0 for nothing in the way."},
+    {"end", "Where it stopped."},
+    {"normal", "The direction the surface it hit faces."},
+    {"entity", "The number of the entity it hit: ENTITYNUM_WORLD for the map, ENTITYNUM_NONE for nothing."},
+    {"surface_flags", "The surface's SURF_* flags."},
+    {"contents", "The CONTENTS_* of what it hit."},
+    {"all_solid", "True when the whole line is inside something solid."},
+    {"start_solid", "True when the line starts inside something solid."},
+    {NULL}};
+
+static PyStructSequence_Desc trace_result_desc = {
+    "TraceResult",
+    "The result of a trace through the world.",
+    trace_result_fields,
+    (sizeof(trace_result_fields) / sizeof(PyStructSequence_Field)) - 1};
+
+// What a client's commands say about it, from input_watch.c.
+static PyTypeObject aim_stats_type = {0};
+
+static PyStructSequence_Field aim_stats_fields[] = {
+    {"weapon", "The weapon number: one of machinegun, shotgun, lightning gun, railgun, chaingun and heavy machinegun."},
+    {"hit", "True for the shots that hit a player, False for the ones that missed."},
+    {"shots", "How many shots this row counts."},
+    {"offset", "Mean angle in degrees between the crosshair and the nearest target's centre as the shot was fired. None when no shot had a target."},
+    {"turn", "Mean degrees the view turned over the 100 ms before the shot."},
+    {"step_max", "The fastest single command in any of those 100 ms, in degrees a second."},
+    {"steps", "Shots by the fastest step before them, as a tuple of counts: under 50, 100, 200, 400, 800, 1600 and 3200 degrees a second, then everything faster."},
+    {NULL}};
+
+static PyStructSequence_Desc aim_stats_desc = {
+    "AimStats",
+    "How one player's hitscan shots with one weapon were aimed, for the hits or for the misses.",
+    aim_stats_fields,
+    (sizeof(aim_stats_fields) / sizeof(PyStructSequence_Field)) - 1};
+
+static PyTypeObject input_stats_type = {0};
+
+static PyStructSequence_Field input_stats_fields[] = {
+    {"commands", "Commands the server has run for this client since it connected or the counters were reset."},
+    {"packets", "Packets those commands arrived in."},
+    {"rate", "Commands in the last whole second of the client's own clock: its frame rate."},
+    {"peak", "The most commands in any one second."},
+    {"packet_rate", "Packets in that same last second."},
+    {"over_seconds", "Seconds in which the rate was over qlx_maxClientFps and its margin."},
+    {"time_ratio", "The client's clock against the server's over the last ten seconds. 0.0 before one has passed."},
+    {"time_ratio_peak", "The highest time_ratio seen."},
+    {"lead", "Milliseconds the newest command's time is ahead of the server's. Negative is usual."},
+    {"lead_peak", "The furthest ahead any command has been."},
+    {"ahead", "Commands more than 200 ms ahead of the server, where the game pins them."},
+    {"behind", "Commands more than 1000 ms behind the server."},
+    {"fov_min", "The lowest field of view sent."},
+    {"fov_max", "The highest field of view sent."},
+    {"gaps", "Commands by the milliseconds since the one before, as a tuple indexed by the gap. The last entry is everything longer."},
+    {"stalls", "Times the server heard nothing from this client for 250 ms or more. A lag switch and a bad link both do it."},
+    {"stall_longest", "The longest of those silences in milliseconds."},
+    {"stalls_minute", "Stalls in the last whole minute."},
+    {"burst_peak", "The most commands the server ran for this client in one server frame."},
+    {"odd_moves", "Commands with a movement value other than 0, 64 or 127. A keyboard sends about one in five thousand; a stick sends them all the time."},
+    {"odd_buttons", "Commands with a button bit set that the game doesn't define."},
+    {NULL}};
+
+static PyStructSequence_Desc input_stats_desc = {
+    "InputStats",
+    "What one client's commands say about its frame rate, clock, field of view and connection.",
+    input_stats_fields,
+    (sizeof(input_stats_fields) / sizeof(PyStructSequence_Field)) - 1};
 
 // The demo stream, from stream.c.
 static PyTypeObject stream_status_type = {0};
@@ -640,7 +764,7 @@ static gentity_t* qlx_live_client(int client_id) {
     return &g_entities[client_id];
 }
 
-static PyObject* makePlayerTuple(int client_id) {
+static PyObject* MakePlayerTuple(int client_id) {
     PyObject *name, *team, *priv;
     PyObject* cid = PyLong_FromLongLong(client_id);
 
@@ -708,7 +832,7 @@ static PyObject* PyMinqlxtended_PlayerInfo(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    // makePlayerTuple reads g_entities, which My_G_ShutdownGame NULLs before the game's own
+    // MakePlayerTuple reads g_entities, which My_G_ShutdownGame NULLs before the game's own
     // shutdown runs. That shutdown still executes bot client commands, so a client_command
     // handler building a Player gets here with no game module.
     if (!qlx_vm_ready()) {
@@ -722,11 +846,11 @@ static PyObject* PyMinqlxtended_PlayerInfo(PyObject* self, PyObject* args) {
         Py_RETURN_NONE;
     }
 
-    return makePlayerTuple(i);
+    return MakePlayerTuple(i);
 }
 
 static PyObject* PyMinqlxtended_PlayersInfo(PyObject* self, PyObject* args) {
-    // makePlayerTuple below reads g_entities as well as svs, and sv_maxclients is the loop
+    // MakePlayerTuple below reads g_entities as well as svs, and sv_maxclients is the loop
     // bound. Both are NULL before the first map.
     if (!qlx_vm_ready()) {
         return NULL;
@@ -747,9 +871,9 @@ static PyObject* PyMinqlxtended_PlayersInfo(PyObject* self, PyObject* args) {
             continue;
         }
 
-        // PyList_SetItem takes a NULL item without complaint, so makePlayerTuple has to be
+        // PyList_SetItem takes a NULL item without complaint, so MakePlayerTuple has to be
         // checked here or a failed slot becomes a NULL element with the error still set.
-        PyObject* player = makePlayerTuple(i);
+        PyObject* player = MakePlayerTuple(i);
         if (!player) {
             Py_DECREF(ret);
             return NULL;
@@ -961,7 +1085,7 @@ static PyObject* PyMinqlxtended_Kick(PyObject* self, PyObject* args) {
 
     // "was kicked" is what SV_Kick_f uses with no reason given, spelled as the engine
     // spells it. A supplied reason is used whole, where SV_Kick_f would render it as
-    // "was kicked: <reason>" and discard it outright past 127 characters.
+    // "was kicked: <reason>" and throw it away outright past 127 characters.
     if (reason == Py_None) {
         My_SV_DropClient(&svs->clients[i], "was kicked");
     } else if (PyUnicode_Check(reason)) {
@@ -1473,6 +1597,202 @@ static PyObject* PyMinqlxtended_PlayerSpawn(PyObject* self, PyObject* args) {
     Py_RETURN_TRUE;
 }
 
+// set_spectating, spectate_lock
+
+static PyObject* PyMinqlxtended_SetSpectating(PyObject* self, PyObject* args) {
+    int client_id, target_id;
+    if (!PyArg_ParseTuple(args, "ii:set_spectating", &client_id, &target_id)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+
+    const char* refused = PlayerEvents_SetSpectating(client_id, target_id);
+    if (refused) {
+        PyErr_SetString(PyExc_ValueError, refused);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject* PyMinqlxtended_SpectateLock(PyObject* self, PyObject* args) {
+    int client_id;
+    PyObject* target = NULL;
+    if (!PyArg_ParseTuple(args, "i|O:spectate_lock", &client_id, &target)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+
+    if (target != NULL) {
+        int target_id = (int)PyLong_AsLong(target);
+        if (target_id == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+
+        const char* refused = PlayerEvents_SetSpectateLock(client_id, target_id);
+        if (refused) {
+            PyErr_SetString(PyExc_ValueError, refused);
+            return NULL;
+        }
+    }
+    return PyLong_FromLong(PlayerEvents_SpectateLock(client_id));
+}
+
+// speed_factor, air_control
+
+static PyObject* PyMinqlxtended_SpeedFactor(PyObject* self, PyObject* args) {
+    int client_id;
+    PyObject* factor = NULL;
+    if (!PyArg_ParseTuple(args, "i|O:speed_factor", &client_id, &factor)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+
+    if (factor != NULL) {
+        double value = PyFloat_AsDouble(factor);
+        if (value == -1.0 && PyErr_Occurred()) {
+            return NULL;
+        }
+
+        const char* refused = Pmove ? PlayerEvents_SetSpeedFactor(client_id, (float)value)
+                                    : "Pmove was not found in this qagame, so speed can't be scaled.";
+        if (refused) {
+            PyErr_SetString(PyExc_ValueError, refused);
+            return NULL;
+        }
+    }
+    return PyFloat_FromDouble(PlayerEvents_SpeedFactor(client_id));
+}
+
+// hold_speed, hold_gravity
+
+static PyObject* HoldMove(PyObject* args, int which, const char* format) {
+    int client_id;
+    PyObject* value = NULL;
+    if (!PyArg_ParseTuple(args, format, &client_id, &value)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+
+    if (value != NULL) {
+        long held = INT_MIN;
+        if (value != Py_None) {
+            held = PyLong_AsLong(value);
+            if (held == -1 && PyErr_Occurred()) {
+                return NULL;
+            }
+            if (held <= INT_MIN || held > INT_MAX) {
+                PyErr_SetString(PyExc_ValueError, "The value is out of range.");
+                return NULL;
+            }
+        }
+
+        const char* refused = Pmove ? PlayerEvents_HoldMove(client_id, which, (int)held)
+                                    : "Pmove was not found in this qagame, so nothing can be held.";
+        if (refused) {
+            PyErr_SetString(PyExc_ValueError, refused);
+            return NULL;
+        }
+    }
+
+    int now;
+    if (PlayerEvents_HeldMove(client_id, which, &now)) {
+        return PyLong_FromLong(now);
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject* PyMinqlxtended_HoldSpeed(PyObject* self, PyObject* args) {
+    return HoldMove(args, MOVE_SPEED, "i|O:hold_speed");
+}
+
+static PyObject* PyMinqlxtended_HoldGravity(PyObject* self, PyObject* args) {
+    return HoldMove(args, MOVE_GRAVITY, "i|O:hold_gravity");
+}
+
+static PyObject* PyMinqlxtended_AirControl(PyObject* self, PyObject* args) {
+    int client_id;
+    PyObject* keep = NULL;
+    if (!PyArg_ParseTuple(args, "i|O:air_control", &client_id, &keep)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+
+    if (keep != NULL) {
+        int value = (int)PyLong_AsLong(keep);
+        if (value == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+        PlayerEvents_SetAirControl(client_id, value);
+    }
+    return PyLong_FromLong(PlayerEvents_AirControl(client_id));
+}
+
+/* G_Spawn calls G_Error, ending the map, when every slot from MAX_CLIENTS up is taken. Everything
+ * that reaches it asks here first. False with an exception set. */
+static qboolean qlx_entity_headroom(void) {
+    if (level->num_entities < ENTITYNUM_MAX_NORMAL) {
+        return qtrue;
+    }
+    for (int i = MAX_CLIENTS; i < ENTITYNUM_MAX_NORMAL; i++) {
+        if (!g_entities[i].inuse) {
+            return qtrue;
+        }
+    }
+    PyErr_SetString(qlx_EngineStateError, "the entity array is full; nothing can spawn.");
+    return qfalse;
+}
+
+// Three numbers out of any sequence. False with an exception set.
+static qboolean qlx_parse_vec3(PyObject* value, vec3_t out, const char* name) {
+    PyObject* seq = PySequence_Fast(value, "expected a sequence of three numbers");
+    if (!seq) {
+        return qfalse;
+    }
+    if (PySequence_Fast_GET_SIZE(seq) != 3) {
+        PyErr_Format(PyExc_ValueError, "%s takes exactly three numbers, got %zd.", name,
+                     PySequence_Fast_GET_SIZE(seq));
+        Py_DECREF(seq);
+        return qfalse;
+    }
+    for (int i = 0; i < 3; i++) {
+        double v = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(seq, i));
+        if (v == -1.0 && PyErr_Occurred()) {
+            Py_DECREF(seq);
+            return qfalse;
+        }
+        out[i] = (vec_t)v;
+    }
+    Py_DECREF(seq);
+    return qtrue;
+}
+
+// An in-use entity by number, with -1 for the world. NULL with an exception set.
+static gentity_t* qlx_entity_or_world(int entity_id, const char* name) {
+    if (entity_id == -1 || entity_id == ENTITYNUM_WORLD) {
+        return &g_entities[ENTITYNUM_WORLD];
+    }
+    if (entity_id < 0 || entity_id >= ENTITYNUM_MAX_NORMAL) {
+        PyErr_Format(PyExc_ValueError, "%s needs to be -1 or a number from 0 to %d.", name,
+                     ENTITYNUM_MAX_NORMAL);
+        return NULL;
+    }
+    if (!g_entities[entity_id].inuse) {
+        PyErr_Format(PyExc_ValueError, "%s: entity %d is not in use.", name, entity_id);
+        return NULL;
+    }
+    return &g_entities[entity_id];
+}
+
 // destroy_kamikaze_timers
 
 static PyObject* PyMinqlxtended_DestroyKamikazeTimers(PyObject* self, PyObject* args) {
@@ -1505,7 +1825,8 @@ static PyObject* PyMinqlxtended_DestroyKamikazeTimers(PyObject* self, PyObject* 
 
 static PyObject* PyMinqlxtended_SpawnItem(PyObject* self, PyObject* args) {
     int item_id, x, y, z;
-    if (!PyArg_ParseTuple(args, "iiii:spawn_item", &item_id, &x, &y, &z)) {
+    PyObject* velocity_obj = Py_None;
+    if (!PyArg_ParseTuple(args, "iiii|O:spawn_item", &item_id, &x, &y, &z, &velocity_obj)) {
         return NULL;
     }
     if (!qlx_vm_ready()) {
@@ -1521,13 +1842,19 @@ static PyObject* PyMinqlxtended_SpawnItem(PyObject* self, PyObject* args) {
 
     vec3_t origin   = {x, y, z};
     vec3_t velocity = {0};
+    if (velocity_obj != Py_None && !qlx_parse_vec3(velocity_obj, velocity, "velocity")) {
+        return NULL;
+    }
+    if (!qlx_entity_headroom()) {
+        return NULL;
+    }
 
     gentity_t* ent = LaunchItem(bg_itemlist + item_id, origin, velocity);
     ent->nextthink = 0;
     ent->think     = 0;
     G_AddEvent(ent, EV_ITEM_RESPAWN, 0); // make item be scaled up
 
-    Py_RETURN_TRUE;
+    return PyMinqlxtended_MakeEntity((int)(ent - g_entities));
 }
 
 // drop_item
@@ -1824,22 +2151,8 @@ static PyObject* PyMinqlxtended_SpawnEntity(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    /*
-     * G_Spawn calls G_Error, ending the map, when every slot from MAX_CLIENTS up is
-     * taken, so check the headroom it would have before letting it try.
-     */
-    if (level->num_entities >= ENTITYNUM_MAX_NORMAL) {
-        int found_free = 0;
-        for (int i = MAX_CLIENTS; i < ENTITYNUM_MAX_NORMAL; i++) {
-            if (!g_entities[i].inuse) {
-                found_free = 1;
-                break;
-            }
-        }
-        if (!found_free) {
-            PyErr_SetString(qlx_EngineStateError, "the entity array is full; nothing can spawn.");
-            return NULL;
-        }
+    if (!qlx_entity_headroom()) {
+        return NULL;
     }
 
     // Materialised up front: nothing below this point may run Python until the arena has
@@ -1903,6 +2216,326 @@ fail:
     level->numSpawnVarChars = 0;
     Py_DECREF(texts);
     return NULL;
+}
+
+// fire_missile/temp_entity/trace/damage/radius_damage/teleport
+// Signatures read from qagame 1069. fire_missile there is the helper the rocket, grenade, plasma
+// and BFG share; the nail and the prox mine build their own.
+
+static PyObject* PyMinqlxtended_FireMissile(PyObject* self, PyObject* args) {
+    const char* kind;
+    PyObject* origin_obj;
+    PyObject* direction_obj;
+    int owner_id = -1;
+    if (!PyArg_ParseTuple(args, "sOO|i:fire_missile", &kind, &origin_obj, &direction_obj, &owner_id)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+
+    static const struct {
+        const char* name;
+        fire_missile_ptr* fn;
+    } kinds[] = {
+        {"rocket", &fire_rocket},
+        {"grenade", &fire_grenade},
+        {"plasma", &fire_plasma},
+        {"bfg", &fire_bfg},
+        {"prox", &fire_prox},
+    };
+    int is_nail           = !strcmp(kind, "nail");
+    fire_missile_ptr fire = NULL;
+    int known             = is_nail;
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        if (!strcmp(kind, kinds[i].name)) {
+            fire  = *kinds[i].fn;
+            known = 1;
+        }
+    }
+    if (!known) {
+        PyErr_Format(PyExc_ValueError,
+                     "kind needs to be rocket, grenade, plasma, bfg, nail or prox, not '%s'.", kind);
+        return NULL;
+    }
+    if (is_nail ? !fire_nail : !fire) {
+        PyErr_Format(qlx_EngineStateError, "fire_%s did not resolve in this build.", kind);
+        return NULL;
+    }
+
+    vec3_t origin, dir;
+    if (!qlx_parse_vec3(origin_obj, origin, "origin") || !qlx_parse_vec3(direction_obj, dir, "direction")) {
+        return NULL;
+    }
+    float length = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if (length < 0.0001f) {
+        PyErr_SetString(PyExc_ValueError, "direction must not be a zero vector.");
+        return NULL;
+    }
+    for (int i = 0; i < 3; i++) {
+        dir[i] /= length;
+    }
+
+    gentity_t* owner = qlx_entity_or_world(owner_id, "owner");
+    if (!owner) {
+        return NULL;
+    }
+    // fire_prox reads the owner's team out of its client without checking for one.
+    if (!strcmp(kind, "prox") && !owner->client) {
+        PyErr_SetString(PyExc_ValueError, "a prox mine needs a player as its owner.");
+        return NULL;
+    }
+    if (!qlx_entity_headroom()) {
+        return NULL;
+    }
+
+    gentity_t* missile;
+    if (is_nail) {
+        // fire_nail spreads the nail across the two axes beside the way it is going.
+        vec3_t axis = {0, 0, 1};
+        if (fabsf(dir[2]) > 0.9f) {
+            axis[0] = 1;
+            axis[2] = 0;
+        }
+        vec3_t right = {dir[1] * axis[2] - dir[2] * axis[1], dir[2] * axis[0] - dir[0] * axis[2],
+                        dir[0] * axis[1] - dir[1] * axis[0]};
+        float rl     = sqrtf(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+        for (int i = 0; i < 3; i++) {
+            right[i] /= rl;
+        }
+        vec3_t up = {right[1] * dir[2] - right[2] * dir[1], right[2] * dir[0] - right[0] * dir[2],
+                     right[0] * dir[1] - right[1] * dir[0]};
+        missile   = fire_nail(owner, origin, dir, right, up);
+    } else {
+        missile = fire(owner, origin, dir);
+    }
+
+    return PyMinqlxtended_MakeEntity((int)(missile - g_entities));
+}
+
+static PyObject* PyMinqlxtended_TempEntity(PyObject* self, PyObject* args) {
+    int event, event_parm = 0;
+    PyObject* origin_obj;
+    if (!PyArg_ParseTuple(args, "iO|i:temp_entity", &event, &origin_obj, &event_parm)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+    if (G_TempEntity == NULL) {
+        PyErr_SetString(qlx_EngineStateError, "G_TempEntity did not resolve in this build.");
+        return NULL;
+    }
+    if (event <= EV_NONE || event >= EV_NUM_ETYPES) {
+        PyErr_Format(PyExc_ValueError, "event needs to be a number from %d to %d.", EV_NONE + 1,
+                     EV_NUM_ETYPES - 1);
+        return NULL;
+    }
+
+    vec3_t origin;
+    if (!qlx_parse_vec3(origin_obj, origin, "origin") || !qlx_entity_headroom()) {
+        return NULL;
+    }
+
+    gentity_t* ent   = G_TempEntity(origin, event);
+    ent->s.eventParm = event_parm;
+    return PyMinqlxtended_MakeEntity((int)(ent - g_entities));
+}
+
+static PyObject* PyMinqlxtended_Trace(PyObject* self, PyObject* args) {
+    PyObject* start_obj;
+    PyObject* end_obj;
+    PyObject* mins_obj = Py_None;
+    PyObject* maxs_obj = Py_None;
+    int skip           = -1;
+    int mask           = MASK_SHOT;
+    if (!PyArg_ParseTuple(args, "OO|OOii:trace", &start_obj, &end_obj, &mins_obj, &maxs_obj, &skip, &mask)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+
+    vec3_t start, end;
+    vec3_t mins = {0};
+    vec3_t maxs = {0};
+    if (!qlx_parse_vec3(start_obj, start, "start") || !qlx_parse_vec3(end_obj, end, "end") ||
+        (mins_obj != Py_None && !qlx_parse_vec3(mins_obj, mins, "mins")) ||
+        (maxs_obj != Py_None && !qlx_parse_vec3(maxs_obj, maxs, "maxs"))) {
+        return NULL;
+    }
+    if (skip < -1 || skip >= MAX_GENTITIES) {
+        PyErr_Format(PyExc_ValueError, "skip needs to be -1 or a number from 0 to %d.", MAX_GENTITIES - 1);
+        return NULL;
+    }
+
+    trace_t tr;
+    if (!Game_Trace(&tr, start, mins, maxs, end, skip < 0 ? ENTITYNUM_NONE : skip, mask)) {
+        PyErr_SetString(qlx_EngineStateError, "the engine's trace did not resolve in this build.");
+        return NULL;
+    }
+
+    PyObject* result = PyStructSequence_New(&trace_result_type);
+    if (!result) {
+        return NULL;
+    }
+    PyStructSequence_SetItem(result, 0, PyFloat_FromDouble(tr.fraction));
+    PyStructSequence_SetItem(result, 1, PyMinqlxtended_Vector3(tr.endpos));
+    PyStructSequence_SetItem(result, 2, PyMinqlxtended_Vector3(tr.plane.normal));
+    PyStructSequence_SetItem(result, 3, PyLong_FromLong(tr.entityNum));
+    PyStructSequence_SetItem(result, 4, PyLong_FromLong(tr.surfaceFlags));
+    PyStructSequence_SetItem(result, 5, PyLong_FromLong(tr.contents));
+    PyStructSequence_SetItem(result, 6, PyBool_FromLong(tr.allsolid));
+    PyStructSequence_SetItem(result, 7, PyBool_FromLong(tr.startsolid));
+    if (PyErr_Occurred()) {
+        Py_DECREF(result);
+        return NULL;
+    }
+    return result;
+}
+
+static PyObject* PyMinqlxtended_Damage(PyObject* self, PyObject* args) {
+    int target_id, amount;
+    int attacker_id         = -1;
+    int inflictor_id        = -1;
+    PyObject* direction_obj = Py_None;
+    PyObject* point_obj     = Py_None;
+    int dflags              = 0;
+    int mod                 = MOD_UNKNOWN;
+    if (!PyArg_ParseTuple(args, "ii|iiOOii:damage", &target_id, &amount, &attacker_id, &inflictor_id,
+                          &direction_obj, &point_obj, &dflags, &mod)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+
+    if (target_id < 0 || target_id >= ENTITYNUM_MAX_NORMAL || !g_entities[target_id].inuse) {
+        PyErr_Format(PyExc_ValueError, "target: entity %d is not in use.", target_id);
+        return NULL;
+    }
+    gentity_t* attacker  = qlx_entity_or_world(attacker_id, "attacker");
+    gentity_t* inflictor = attacker ? qlx_entity_or_world(inflictor_id, "inflictor") : NULL;
+    if (!inflictor) {
+        return NULL;
+    }
+
+    vec3_t dir, point;
+    if ((direction_obj != Py_None && !qlx_parse_vec3(direction_obj, dir, "direction")) ||
+        (point_obj != Py_None && !qlx_parse_vec3(point_obj, point, "point"))) {
+        return NULL;
+    }
+
+    // Through the hook, so damage, damage_applied and a results recording all see it.
+    My_G_Damage(&g_entities[target_id], inflictor, attacker, direction_obj != Py_None ? dir : NULL,
+                point_obj != Py_None ? point : NULL, amount, dflags, mod);
+    Py_RETURN_NONE;
+}
+
+/* Splash damage, worked out here. The game module's G_RadiusDamage reads the damage, the radius
+ * and the attacker out of a missile entity, so it cannot be called for a bare point. This is
+ * Quake 3's version: full damage at the centre falling to none at the radius, measured to each
+ * entity's box, and nothing through a wall. */
+static PyObject* PyMinqlxtended_RadiusDamage(PyObject* self, PyObject* args) {
+    PyObject* origin_obj;
+    int amount, radius;
+    int attacker_id = -1;
+    int ignore_id   = -1;
+    int mod         = MOD_UNKNOWN;
+    if (!PyArg_ParseTuple(args, "Oii|iii:radius_damage", &origin_obj, &amount, &radius, &attacker_id,
+                          &ignore_id, &mod)) {
+        return NULL;
+    }
+    if (!qlx_vm_ready()) {
+        return NULL;
+    }
+    if (radius < 1) {
+        PyErr_SetString(PyExc_ValueError, "radius needs to be at least 1.");
+        return NULL;
+    }
+
+    vec3_t origin;
+    if (!qlx_parse_vec3(origin_obj, origin, "origin")) {
+        return NULL;
+    }
+    gentity_t* attacker = qlx_entity_or_world(attacker_id, "attacker");
+    if (!attacker) {
+        return NULL;
+    }
+
+    vec3_t none = {0};
+    long hit    = 0;
+    for (int i = 0; i < level->num_entities && i < ENTITYNUM_MAX_NORMAL; i++) {
+        gentity_t* ent = &g_entities[i];
+        if (!ent->inuse || !ent->takedamage || i == ignore_id) {
+            continue;
+        }
+
+        vec3_t away;
+        vec3_t middle;
+        for (int k = 0; k < 3; k++) {
+            if (origin[k] < ent->r.absmin[k]) {
+                away[k] = ent->r.absmin[k] - origin[k];
+            } else if (origin[k] > ent->r.absmax[k]) {
+                away[k] = origin[k] - ent->r.absmax[k];
+            } else {
+                away[k] = 0;
+            }
+            middle[k] = (ent->r.absmin[k] + ent->r.absmax[k]) * 0.5f;
+        }
+        float dist = sqrtf(away[0] * away[0] + away[1] * away[1] + away[2] * away[2]);
+        if (dist >= radius) {
+            continue;
+        }
+
+        trace_t tr;
+        if (!Game_Trace(&tr, origin, none, none, middle, ENTITYNUM_NONE, MASK_SOLID)) {
+            PyErr_SetString(qlx_EngineStateError, "the engine's trace did not resolve in this build.");
+            return NULL;
+        }
+        if (tr.fraction < 1.0f && tr.entityNum != i) {
+            continue;
+        }
+
+        // Pushed away from the blast and a little upwards, as the game module does it.
+        vec3_t dir = {ent->r.currentOrigin[0] - origin[0], ent->r.currentOrigin[1] - origin[1],
+                      ent->r.currentOrigin[2] - origin[2] + 24};
+        My_G_Damage(ent, &g_entities[ENTITYNUM_WORLD], attacker, dir, origin,
+                    (int)((float)amount * (1.0f - dist / (float)radius)), DAMAGE_RADIUS, mod);
+        hit++;
+    }
+
+    return PyLong_FromLong(hit);
+}
+
+static PyObject* PyMinqlxtended_Teleport(PyObject* self, PyObject* args) {
+    int client_id;
+    PyObject* origin_obj;
+    PyObject* angles_obj;
+    if (!PyArg_ParseTuple(args, "iOO:teleport", &client_id, &origin_obj, &angles_obj)) {
+        return NULL;
+    }
+
+    gentity_t* ent = qlx_live_client(client_id);
+    if (!ent) {
+        return NULL;
+    }
+    if (TeleportPlayer == NULL) {
+        PyErr_SetString(qlx_EngineStateError, "TeleportPlayer did not resolve in this build.");
+        return NULL;
+    }
+
+    vec3_t origin, angles;
+    if (!qlx_parse_vec3(origin_obj, origin, "origin") || !qlx_parse_vec3(angles_obj, angles, "angles")) {
+        return NULL;
+    }
+    // Two effect entities, one at each end.
+    if (!qlx_entity_headroom()) {
+        return NULL;
+    }
+
+    TeleportPlayer(ent, origin, angles);
+    Py_RETURN_NONE;
 }
 
 static PyObject* PyMinqlxtended_LinkEntity(PyObject* self, PyObject* args) {
@@ -2022,6 +2655,19 @@ static PyObject* PyMinqlxtended_RemoveDroppedItems(PyObject* self, PyObject* arg
 
 // slay_with_mod
 
+/*
+ * Kill a player through G_Damage, the path that raises player_die and with it death/kill.
+ * The game module halves self-inflicted damage, hence the doubling; doubled full health lands
+ * past the -40 that gibs, so a slay still gibs. MOD_KAMIKAZE gets the 100000 the explosion
+ * itself carries.
+ */
+static inline void SlayPlayer(gentity_t* ent, int mod) {
+    int damage = ent->health + (mod == MOD_KAMIKAZE ? 100000 : 0);
+
+    ent->client->ps.stats[STAT_ARMOR] = 0;
+    G_Damage(ent, ent, ent, NULL, NULL, damage * 2, DAMAGE_NO_PROTECTION, mod);
+}
+
 static PyObject* PyMinqlxtended_SlayWithMod(PyObject* self, PyObject* args) {
     int client_id, mod;
     if (!PyArg_ParseTuple(args, "ii:slay_with_mod", &client_id, &mod)) {
@@ -2036,8 +2682,6 @@ static PyObject* PyMinqlxtended_SlayWithMod(PyObject* self, PyObject* args) {
         Py_RETURN_TRUE;
     }
 
-    // Shared with the `slay` console command in commands.c, so both raise player_die and
-    // the death and kill events.
     SlayPlayer(&g_entities[client_id], mod);
     Py_RETURN_TRUE;
 }
@@ -2339,8 +2983,8 @@ static PyObject* PyMinqlxtended_PlayerExpandedStats(PyObject* self, PyObject* ar
     PyStructSequence_SetItem(stats, 22, PyLong_FromLong(es->domThreeFlagsTime));
 
     const int* weapon_arrays[] = {es->numWeaponKills, es->numWeaponDeaths, es->shotsFired,
-                                  es->shotsHit,       es->damageDealt,     es->damageTaken,
-                                  es->weaponPickups,  es->weaponUsageTime};
+                                  es->shotsHit, es->damageDealt, es->damageTaken,
+                                  es->weaponPickups, es->weaponUsageTime};
     for (unsigned i = 0; i < sizeof(weapon_arrays) / sizeof(*weapon_arrays); i++) {
         PyObject* seq = weapons_seq(weapon_arrays[i]);
         if (seq == NULL) {
@@ -2404,7 +3048,8 @@ static PyObject* PyMinqlxtended_PlayerExpandedStats(PyObject* self, PyObject* ar
 
 static PyObject* PyMinqlxtended_StartDemo(PyObject* self, PyObject* args) {
     int client_id;
-    if (!PyArg_ParseTuple(args, "i:start_demo", &client_id)) {
+    int ucmd = -1;
+    if (!PyArg_ParseTuple(args, "i|i:start_demo", &client_id, &ucmd)) {
         return NULL;
     }
 
@@ -2412,7 +3057,12 @@ static PyObject* PyMinqlxtended_StartDemo(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!Demo_Request(client_id, 1)) {
+    if (ucmd < -1 || ucmd > 2) {
+        PyErr_Format(PyExc_ValueError, "ucmd must be -1, 0, 1 or 2, not %d", ucmd);
+        return NULL;
+    }
+
+    if (!Demo_Request(client_id, 1) || !Demo_RequestInput(client_id, ucmd)) {
         Py_RETURN_FALSE;
     }
 
@@ -2476,8 +3126,9 @@ static PyObject* PyMinqlxtended_DemoStatus(PyObject* self, PyObject* args) {
     return status;
 }
 
-// flush_demo, and democut for plugins. democut reads and writes files and touches nothing else,
-// so demo_scan, demo_cut and demo_index run on any thread and let go of the GIL while they work.
+// flush_demo, and demo_cut.c for plugins. demo_cut.c reads and writes files and touches nothing
+// else, so demo_scan, demo_cut and demo_index run on any thread and let go of the GIL while they
+// work.
 
 static PyObject* PyMinqlxtended_FlushDemo(PyObject* self, PyObject* args) {
     int client_id;
@@ -2492,7 +3143,7 @@ static PyObject* PyMinqlxtended_FlushDemo(PyObject* self, PyObject* args) {
     return PyBool_FromLong(Demo_Flush(client_id) == qtrue);
 }
 
-static PyObject* MakeDemoScan(const demo_scan_t* s) {
+static PyObject* MakeDemoScan(const demo_cut_scan_t* s) {
     PyObject* items[] = {
         PyLong_FromLong(s->first_ms),
         PyLong_FromLong(s->last_ms),
@@ -2541,11 +3192,11 @@ static PyObject* PyMinqlxtended_DemoScan(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    demo_scan_t scan;
+    demo_cut_scan_t scan;
     char err[512];
     int rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = demo_scan(PyBytes_AS_STRING(path), max_bytes, arm_seq, &scan, err, (int)sizeof(err));
+    rc = DemoCut_Scan(PyBytes_AS_STRING(path), max_bytes, arm_seq, &scan, err, (int)sizeof(err));
     Py_END_ALLOW_THREADS
     Py_DECREF(path);
 
@@ -2566,7 +3217,7 @@ static PyObject* PyMinqlxtended_DemoCut(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    // democut creates out_path while it is still reading path, so one file for both would
+    // DemoCut_Cut creates out_path while it is still reading path, so one file for both would
     // truncate the input.
     struct stat in_st, out_st;
     int same = stat(PyBytes_AS_STRING(path), &in_st) == 0 && stat(PyBytes_AS_STRING(out_path), &out_st) == 0 &&
@@ -2585,8 +3236,8 @@ static PyObject* PyMinqlxtended_DemoCut(PyObject* self, PyObject* args) {
     char err[512];
     int rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = demo_cut(PyBytes_AS_STRING(path), max_bytes, PyBytes_AS_STRING(out_path), start_ms, end_ms, start_seq,
-                  err, (int)sizeof(err));
+    rc = DemoCut_Cut(PyBytes_AS_STRING(path), max_bytes, PyBytes_AS_STRING(out_path), start_ms, end_ms, start_seq,
+                     err, (int)sizeof(err));
     Py_END_ALLOW_THREADS
     Py_DECREF(path);
     Py_DECREF(out_path);
@@ -2604,17 +3255,17 @@ static PyObject* PyMinqlxtended_DemoIndex(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    demo_index_result_t index;
+    demo_cut_index_t index;
     memset(&index, 0, sizeof(index));
     char err[512];
     int rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = demo_index(PyBytes_AS_STRING(path), &index, err, (int)sizeof(err));
+    rc = DemoCut_Index(PyBytes_AS_STRING(path), &index, err, (int)sizeof(err));
     Py_END_ALLOW_THREADS
     Py_DECREF(path);
 
     if (rc != 0) {
-        demo_index_free(&index);
+        DemoCut_FreeIndex(&index);
         PyErr_SetString(PyExc_OSError, err);
         return NULL;
     }
@@ -2622,15 +3273,15 @@ static PyObject* PyMinqlxtended_DemoIndex(PyObject* self, PyObject* args) {
     PyObject* scan = MakeDemoScan(&index.scan);
     PyObject* rows = PyList_New(index.count);
     for (int i = 0; scan && rows && i < index.count; i++) {
-        const demo_snap_t* s = &index.snaps[i];
-        PyObject* row        = Py_BuildValue("(Liii)", s->off, s->t, s->len, s->delta);
+        const demo_cut_snap_t* s = &index.snaps[i];
+        PyObject* row            = Py_BuildValue("(Liii)", s->off, s->t, s->len, s->delta);
         if (row == NULL) {
             Py_CLEAR(rows);
             break;
         }
         PyList_SET_ITEM(rows, i, row);
     }
-    demo_index_free(&index);
+    DemoCut_FreeIndex(&index);
 
     if (scan == NULL || rows == NULL) {
         Py_XDECREF(scan);
@@ -2667,6 +3318,123 @@ static PyObject* PyMinqlxtended_ReliableStatus(PyObject* self, PyObject* args) {
     PyStructSequence_SetItem(status, 9, PyLong_FromLong(rs.worst_slot));
 
     return status;
+}
+
+// input_stats
+
+static PyObject* PyMinqlxtended_InputStats(PyObject* self, PyObject* args) {
+    int client_id;
+    if (!PyArg_ParseTuple(args, "i:input_stats", &client_id)) {
+        return NULL;
+    }
+
+    if (!qlx_on_game_thread("input_stats()") || !qlx_valid_client_id(client_id)) {
+        return NULL;
+    }
+
+    input_stats_t st;
+    if (!InputWatch_Stats(client_id, &st)) {
+        memset(&st, 0, sizeof(st));
+    }
+
+    PyObject* gaps = PyTuple_New(INPUT_GAP_BUCKETS);
+    if (gaps == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < INPUT_GAP_BUCKETS; i++) {
+        PyTuple_SET_ITEM(gaps, i, PyLong_FromUnsignedLong(st.gaps[i]));
+    }
+
+    PyObject* status = PyStructSequence_New(&input_stats_type);
+    if (status == NULL) {
+        Py_DECREF(gaps);
+        return NULL;
+    }
+
+    PyStructSequence_SetItem(status, 0, PyLong_FromUnsignedLong(st.commands));
+    PyStructSequence_SetItem(status, 1, PyLong_FromUnsignedLong(st.packets));
+    PyStructSequence_SetItem(status, 2, PyLong_FromLong(st.rate));
+    PyStructSequence_SetItem(status, 3, PyLong_FromLong(st.peak));
+    PyStructSequence_SetItem(status, 4, PyLong_FromLong(st.packet_rate));
+    PyStructSequence_SetItem(status, 5, PyLong_FromLong(st.over_seconds));
+    PyStructSequence_SetItem(status, 6, PyFloat_FromDouble(st.time_ratio));
+    PyStructSequence_SetItem(status, 7, PyFloat_FromDouble(st.time_ratio_peak));
+    PyStructSequence_SetItem(status, 8, PyLong_FromLong(st.lead));
+    PyStructSequence_SetItem(status, 9, PyLong_FromLong(st.lead_peak));
+    PyStructSequence_SetItem(status, 10, PyLong_FromUnsignedLong(st.ahead));
+    PyStructSequence_SetItem(status, 11, PyLong_FromUnsignedLong(st.behind));
+    PyStructSequence_SetItem(status, 12, PyLong_FromLong(st.fov_min));
+    PyStructSequence_SetItem(status, 13, PyLong_FromLong(st.fov_max));
+    PyStructSequence_SetItem(status, 14, gaps);
+    PyStructSequence_SetItem(status, 15, PyLong_FromUnsignedLong(st.stalls));
+    PyStructSequence_SetItem(status, 16, PyLong_FromLong(st.stall_longest));
+    PyStructSequence_SetItem(status, 17, PyLong_FromLong(st.stalls_minute));
+    PyStructSequence_SetItem(status, 18, PyLong_FromLong(st.burst_peak));
+    PyStructSequence_SetItem(status, 19, PyLong_FromUnsignedLong(st.odd_moves));
+    PyStructSequence_SetItem(status, 20, PyLong_FromUnsignedLong(st.odd_buttons));
+
+    return status;
+}
+
+// aim_stats
+
+static PyObject* PyMinqlxtended_AimStats(PyObject* self, PyObject* args) {
+    int client_id;
+    if (!PyArg_ParseTuple(args, "i:aim_stats", &client_id)) {
+        return NULL;
+    }
+
+    if (!qlx_on_game_thread("aim_stats()") || !qlx_valid_client_id(client_id)) {
+        return NULL;
+    }
+
+    aim_stats_t st;
+    if (!AimWatch_Stats(client_id, &st)) {
+        memset(&st, 0, sizeof(st));
+    }
+
+    PyObject* rows = PyList_New(0);
+    if (rows == NULL) {
+        return NULL;
+    }
+    for (int weapon = 0; weapon < AIM_WEAPONS; weapon++) {
+        for (int hit = 1; hit >= 0; hit--) {
+            const aim_row_t* row = &st.rows[weapon][hit];
+            if (!row->shots) {
+                continue;
+            }
+
+            PyObject* steps = PyTuple_New(AIM_STEP_BUCKETS);
+            PyObject* item  = PyStructSequence_New(&aim_stats_type);
+            if (steps == NULL || item == NULL) {
+                Py_XDECREF(steps);
+                Py_XDECREF(item);
+                Py_DECREF(rows);
+                return NULL;
+            }
+            for (int i = 0; i < AIM_STEP_BUCKETS; i++) {
+                PyTuple_SET_ITEM(steps, i, PyLong_FromUnsignedLong(row->steps[i]));
+            }
+
+            PyStructSequence_SetItem(item, 0, PyLong_FromLong(aim_weapons[weapon]));
+            PyStructSequence_SetItem(item, 1, PyBool_FromLong(hit));
+            PyStructSequence_SetItem(item, 2, PyLong_FromUnsignedLong(row->shots));
+            PyStructSequence_SetItem(item, 3,
+                                     row->offset_shots ? PyFloat_FromDouble(row->offset_sum / row->offset_shots)
+                                                       : Py_NewRef(Py_None));
+            PyStructSequence_SetItem(item, 4, PyFloat_FromDouble(row->turn_sum / row->shots));
+            PyStructSequence_SetItem(item, 5, PyFloat_FromDouble(row->step_max));
+            PyStructSequence_SetItem(item, 6, steps);
+
+            int failed = PyList_Append(rows, item);
+            Py_DECREF(item);
+            if (failed) {
+                Py_DECREF(rows);
+                return NULL;
+            }
+        }
+    }
+    return rows;
 }
 
 // start_stream/stop_stream/stream_status
@@ -2735,9 +3503,8 @@ static PyObject* PyMinqlxtended_StreamStatus(PyObject* self, PyObject* args) {
         PyStructSequence_SetItem(slot, 3, PyBool_FromLong(ss.slots[i].resyncing));
         PyStructSequence_SetItem(slot, 4, PyLong_FromLong(ss.slots[i].requested));
         PyStructSequence_SetItem(slot, 5, PyLong_FromUnsignedLong(ss.slots[i].gen));
-        PyStructSequence_SetItem(slot, 6, PyUnicode_DecodeUTF8(ss.slots[i].name,
-                                                              (Py_ssize_t)strlen(ss.slots[i].name),
-                                                              "ignore"));
+        PyStructSequence_SetItem(slot, 6,
+                                 PyUnicode_DecodeUTF8(ss.slots[i].name, (Py_ssize_t)strlen(ss.slots[i].name), "ignore"));
         PyTuple_SET_ITEM(slots, i, slot);
     }
 
@@ -2852,10 +3619,35 @@ static PyMethodDef minqlxtendedMethods[] = {
      "is what the vote_started event reports; -1, the default, means nobody."},
     {"player_spawn", PyMinqlxtended_PlayerSpawn, METH_VARARGS,
      "Forces the player to spawn in the map (no matter the team!)"},
+    {"set_spectating", PyMinqlxtended_SetSpectating, METH_VARARGS,
+     "Makes a spectator, or a player sitting out a round, follow target_id; -1 lets them fly "
+     "free. Raises no spectate_change. ValueError if either player will not do."},
+    {"spectate_lock", PyMinqlxtended_SpectateLock, METH_VARARGS,
+     "Returns who client_id is held on, -1 for nobody. Given target_id, first holds them on "
+     "that player until it can no longer be followed, or lets go with -1."},
+    {"speed_factor", PyMinqlxtended_SpeedFactor, METH_VARARGS,
+     "Returns the multiplier on client_id's movement speed, 1.0 being stock. Given factor, sets "
+     "it first. It lasts until they disconnect or the map changes."},
+    {"hold_speed", PyMinqlxtended_HoldSpeed, METH_VARARGS,
+     "hold_speed(client_id, value=...) -- returns the speed client_id is held at, or None for "
+     "the game's own. Given value, holds them at it first; None lets go.\n\n"
+     "The game writes g_speed into every player before each move. A held value replaces it, "
+     "and speed_factor then scales it. It lasts until they disconnect or the map changes."},
+    {"hold_gravity", PyMinqlxtended_HoldGravity, METH_VARARGS,
+     "hold_gravity(client_id, value=...) -- returns the gravity client_id is held at, or None "
+     "for the game's own. Given value, holds them at it first; None lets go.\n\n"
+     "The game writes g_gravity into every player before each move. A held value replaces it "
+     "for this player alone, and their client predicts with it. It lasts until they disconnect "
+     "or the map changes."},
+    {"air_control", PyMinqlxtended_AirControl, METH_VARARGS,
+     "Returns the air control client_id is given at each spawn: 1 on, 0 off, -1 for the "
+     "game's own choice. Given keep, sets that first."},
     {"destroy_kamikaze_timers", PyMinqlxtended_DestroyKamikazeTimers, METH_NOARGS,
      "Removes all current kamikaze timers."},
     {"spawn_item", PyMinqlxtended_SpawnItem, METH_VARARGS,
-     "Spawns item with specified coordinates."},
+     "spawn_item(item_id, x, y, z, velocity=None) -- put an item in the world and return its "
+     "Entity. It falls to the floor, or flies off first when given a velocity, and stays until "
+     "taken."},
     {"add_event", PyMinqlxtended_AddEvent, METH_VARARGS,
      "Raises an EntityEvent on an entity, so clients play the sound or draw the effect it "
      "stands for. event_parm is the event's argument and means something different per "
@@ -2873,7 +3665,9 @@ static PyMethodDef minqlxtendedMethods[] = {
     {"player_expanded_stats", PyMinqlxtended_PlayerExpandedStats, METH_VARARGS,
      "Get the full set of detailed stats QL tracks for a player this match."},
     {"start_demo", PyMinqlxtended_StartDemo, METH_VARARGS,
-     "Records a demo of the player regardless of sv_demoRecord. Recording begins at the client's next gamestate."},
+     "Records a demo of the player regardless of sv_demoRecord. Recording begins at the client's next gamestate. "
+     "ucmd sets the player's .ucmd_91 level: 0 none, 1 commands, 2 commands and results, -1 (the default) follows "
+     "sv_demoRecord."},
     {"stop_demo", PyMinqlxtended_StopDemo, METH_VARARGS,
      "Stops recording the player and finalises any open demo, even if sv_demoRecord is on."},
     {"demo_status", PyMinqlxtended_DemoStatus, METH_VARARGS,
@@ -2907,6 +3701,17 @@ static PyMethodDef minqlxtendedMethods[] = {
      "reliable_status() -- a ReliableStatus snapshot of the reliable command channel.\n\n"
      "The backlog field is the deepest live per-client backlog out of the 64-slot ring; "
      "a plugin about to mass-message can pace itself against it."},
+    {"input_stats", PyMinqlxtended_InputStats, METH_VARARGS,
+     "input_stats(client_id) -- an InputStats of what this client's commands say about it.\n\n"
+     "rate is the client's frame rate, counted from the commands themselves. The stock client "
+     "stops at 250, which reads as about 248 with no second over 266. Game thread only."},
+    {"aim_stats", PyMinqlxtended_AimStats, METH_VARARGS,
+     "aim_stats(client_id) -- a list of AimStats, one for each hitscan weapon this client has "
+     "fired, hits and misses apart.\n\n"
+     "Each holds how far the crosshair was from the nearest target, how far the view turned in "
+     "the 100 ms before the shot and how fast its quickest step was. They are the measures "
+     "tools/ucmd_aim.py takes from a recording. Nothing judges them. Empty with qlx_aimStats 0. "
+     "Game thread only."},
     {"start_stream", PyMinqlxtended_StartStream, METH_VARARGS,
      "start_stream(client_id) -- stream this player's point of view, overriding sv_demoStream "
      "and sv_demoStreamSlots.\n\n"
@@ -2947,6 +3752,45 @@ static PyMethodDef minqlxtendedMethods[] = {
      "function immediately. Returns the new Entity, or None when the engine filtered it "
      "out (gametype keys, item rules, or an unknown classname), which it prints to the "
      "server console. Game thread only."},
+    {"fire_missile", PyMinqlxtended_FireMissile, METH_VARARGS,
+     "fire_missile(kind, origin, direction, owner=-1) -- launch a missile and return its "
+     "Entity.\n\n"
+     "kind is 'rocket', 'grenade', 'plasma', 'bfg', 'nail' or 'prox'. The missile leaves origin "
+     "along direction at the weapon's own speed and does the weapon's own damage. owner is the "
+     "entity it belongs to: it passes through its owner, and a kill is credited to them. -1 is "
+     "the world. A prox mine needs a player as its owner. The trajectory is in the entity's "
+     "s.pos_* fields and can be rewritten every frame to steer it. Game thread only."},
+    {"temp_entity", PyMinqlxtended_TempEntity, METH_VARARGS,
+     "temp_entity(event, origin, event_parm=0) -- a one-shot event at a point, such as an "
+     "explosion or a teleport flash. Returns the Entity carrying it, which the game frees a "
+     "moment later.\n\n"
+     "Further fields the event reads (s.origin2, s.other_entity_num, s.weapon) can be set on "
+     "what comes back, before the frame ends. A parm the client doesn't expect can drop "
+     "clients, as with add_event. Game thread only."},
+    {"trace", PyMinqlxtended_Trace, METH_VARARGS,
+     "trace(start, end, mins=None, maxs=None, skip=-1, mask=MASK_SHOT) -- sweep a point, or a "
+     "box of mins and maxs, from start to end and return a TraceResult for the first thing "
+     "in the way.\n\n"
+     "skip is an entity number to pass through, usually whoever is doing the looking. mask is "
+     "what stops it: MASK_SHOT for anything a bullet hits, MASK_SOLID for the map alone, "
+     "MASK_PLAYERSOLID for what blocks a player. Game thread only."},
+    {"damage", PyMinqlxtended_Damage, METH_VARARGS,
+     "damage(target, amount, attacker=-1, inflictor=-1, direction=None, point=None, flags=0, "
+     "mod=0) -- damage an entity through the game's own G_Damage, with its armor, knockback, "
+     "team rules and kill handling.\n\n"
+     "attacker and inflictor are entity numbers, -1 for the world. direction gives the "
+     "knockback; without one there is none. flags is a DAMAGE_* bitfield and mod a "
+     "MeansOfDeath index. The damage and damage_applied events go off for it. Game thread "
+     "only."},
+    {"radius_damage", PyMinqlxtended_RadiusDamage, METH_VARARGS,
+     "radius_damage(origin, amount, radius, attacker=-1, ignore=-1, mod=0) -- splash damage "
+     "at a point. Returns how many entities it damaged.\n\n"
+     "amount at the centre, falling to nothing at radius, and nothing through a wall. ignore "
+     "is an entity number left out. Game thread only."},
+    {"teleport", PyMinqlxtended_Teleport, METH_VARARGS,
+     "teleport(client_id, origin, angles) -- move a player the way a teleporter does: the "
+     "flash at both ends, a push forwards, and a telefrag for whoever is standing there. "
+     "Setting Player.position moves them with none of that. Game thread only."},
     {"link_entity", PyMinqlxtended_LinkEntity, METH_VARARGS,
      "link_entity(entity_id) -- (re)link an entity into the world, as trap_LinkEntity "
      "does.\n\n"
@@ -2961,8 +3805,8 @@ static PyMethodDef minqlxtendedMethods[] = {
      "back False. Game thread only."},
     {NULL, NULL, 0, NULL}};
 
-// "_minqlxtended" matches PyImport_AppendInittab. m_name becomes __name__, and if it disagrees
-// with the sys.modules key then tracebacks and help() name the wrong module. The types keep
+// "_minqlxtended" matches PyImport_AppendInittab. m_name becomes __name__, and if it differs
+// from the sys.modules key then tracebacks and help() name the wrong module. The types keep
 // tp_name = "minqlxtended.X", which is where they are reached from.
 static PyModuleDef minqlxtendedModule = {
     PyModuleDef_HEAD_INIT, "_minqlxtended", NULL, -1, minqlxtendedMethods,
@@ -2984,8 +3828,8 @@ static PyObject* PyMinqlxtended_StructSeqReplace(PyObject* self, PyObject* args,
         return NULL;
     }
 
-    Py_ssize_t count  = PyTuple_GET_SIZE(fields);
-    PyObject* values  = PyTuple_New(count);
+    Py_ssize_t count = PyTuple_GET_SIZE(fields);
+    PyObject* values = PyTuple_New(count);
     if (!values) {
         return NULL;
     }
@@ -3185,6 +4029,11 @@ static PyObject* PyMinqlxtended_InitModule(void) {
 
     // Entity types, for entities()' etype filter and Entity.s.e_type.
     PyModule_AddIntMacro(module, MAX_GENTITIES);
+    PyModule_AddIntMacro(module, ENTITYNUM_WORLD);
+    PyModule_AddIntMacro(module, ENTITYNUM_NONE);
+    PyModule_AddIntMacro(module, MASK_SOLID);
+    PyModule_AddIntMacro(module, MASK_PLAYERSOLID);
+    PyModule_AddIntMacro(module, MASK_SHOT);
     PyModule_AddIntMacro(module, ET_GENERAL);
     PyModule_AddIntMacro(module, ET_PLAYER);
     PyModule_AddIntMacro(module, ET_ITEM);
@@ -3323,6 +4172,53 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     PyModule_AddIntMacro(module, TR_CUSTOM_GRAVITY);
 
     // G_Say's mode, as handed to the chat handler.
+    PyModule_AddIntMacro(module, PM_NORMAL);
+    PyModule_AddIntMacro(module, PM_NOCLIP);
+    PyModule_AddIntMacro(module, PM_SPECTATOR);
+    PyModule_AddIntMacro(module, PM_DEAD);
+    PyModule_AddIntMacro(module, PM_FREEZE);
+    PyModule_AddIntMacro(module, PM_INTERMISSION);
+    PyModule_AddIntMacro(module, PM_TUTORIAL);
+
+    PyModule_AddIntMacro(module, PMF_DUCKED);
+    PyModule_AddIntMacro(module, PMF_JUMP_HELD);
+    PyModule_AddIntMacro(module, PMF_FROZEN);
+    PyModule_AddIntMacro(module, PMF_BACKWARDS_JUMP);
+    PyModule_AddIntMacro(module, PMF_BACKWARDS_RUN);
+    PyModule_AddIntMacro(module, PMF_TIME_LAND);
+    PyModule_AddIntMacro(module, PMF_TIME_KNOCKBACK);
+    PyModule_AddIntMacro(module, PMF_TIME_WATERJUMP);
+    PyModule_AddIntMacro(module, PMF_PAUSED);
+    PyModule_AddIntMacro(module, PMF_RESPAWNED);
+    PyModule_AddIntMacro(module, PMF_USE_ITEM_HELD);
+    PyModule_AddIntMacro(module, PMF_GRAPPLE_PULL);
+    PyModule_AddIntMacro(module, PMF_FOLLOW);
+    PyModule_AddIntMacro(module, PMF_HOOKED);
+    PyModule_AddIntMacro(module, PMF_INVULEXPAND);
+    PyModule_AddIntMacro(module, PMF_HOOK_RELEASED);
+    PyModule_AddIntMacro(module, PMF_AIR_CONTROL);
+    PyModule_AddIntMacro(module, PMF_DOUBLE_JUMP);
+    PyModule_AddIntMacro(module, PMF_NO_AUTOHOP);
+    PyModule_AddIntMacro(module, PMF_ZOMBIE);
+    PyModule_AddIntMacro(module, PMF_CROUCH_SLIDE);
+    PyModule_AddIntMacro(module, PMF_CROUCH_SLIDE_ENABLED);
+    PyModule_AddIntMacro(module, PMF_CIRCLE_STRAFE);
+    PyModule_AddIntMacro(module, PMF_AUTOHOP_BLOCK);
+    PyModule_AddIntMacro(module, PMF_USE_ITEM);
+    PyModule_AddIntMacro(module, PMF_LOADOUT_LOCKED);
+    PyModule_AddIntMacro(module, PMF_ALL_TIMES);
+
+    PyModule_AddIntMacro(module, FLAG_ATBASE);
+    PyModule_AddIntMacro(module, FLAG_TAKEN);
+    PyModule_AddIntMacro(module, FLAG_DROPPED);
+    PyModule_AddIntMacro(module, FLAG_TAKEN_RED);
+    PyModule_AddIntMacro(module, FLAG_TAKEN_BLUE);
+
+    PyModule_AddIntMacro(module, SPECTATOR_NOT);
+    PyModule_AddIntMacro(module, SPECTATOR_FREE);
+    PyModule_AddIntMacro(module, SPECTATOR_FOLLOW);
+    PyModule_AddIntMacro(module, SPECTATOR_SCOREBOARD);
+
     PyModule_AddIntMacro(module, SAY_ALL);
     PyModule_AddIntMacro(module, SAY_TEAM);
     PyModule_AddIntMacro(module, SAY_TELL);
@@ -3534,6 +4430,8 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     PyModule_AddIntMacro(module, CS_SCORE2NDPLAYER);
     PyModule_AddIntMacro(module, CS_CLIENTNUM1STPLAYER);
     PyModule_AddIntMacro(module, CS_CLIENTNUM2NDPLAYER);
+    PyModule_AddIntMacro(module, CS_NAME1STPLAYER);
+    PyModule_AddIntMacro(module, CS_NAME2NDPLAYER);
     PyModule_AddIntMacro(module, CS_ATMOSEFFECT);
     PyModule_AddIntMacro(module, CS_MOST_DAMAGEDEALT_PLYR);
     PyModule_AddIntMacro(module, CS_MOST_ACCURATE_PLYR);
@@ -3607,8 +4505,8 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     PyModule_AddIntMacro(module, MODELINDEX_SCOUT);
     PyModule_AddIntMacro(module, MODELINDEX_GUARD);
     PyModule_AddIntMacro(module, MODELINDEX_DAMAGE);
-    PyModule_AddIntMacro(module, MODELINDEX_AMMOREGEN);
-    PyModule_AddIntMacro(module, MODELINDEX_DOMINATIONPOINT);
+    PyModule_AddIntMacro(module, MODELINDEX_ARMORREGEN);
+    PyModule_AddIntMacro(module, MODELINDEX_NEUTRALFLAG);
     PyModule_AddIntMacro(module, MODELINDEX_REDSKULL);
     PyModule_AddIntMacro(module, MODELINDEX_BLUESKULL);
     PyModule_AddIntMacro(module, MODELINDEX_NAILGUN);
@@ -3635,6 +4533,9 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     PyStructSequence_InitType(&demo_status_type, &demo_status_desc);
     PyStructSequence_InitType(&demo_scan_type, &demo_scan_desc);
     PyStructSequence_InitType(&reliable_status_type, &reliable_status_desc);
+    PyStructSequence_InitType(&input_stats_type, &input_stats_desc);
+    PyStructSequence_InitType(&aim_stats_type, &aim_stats_desc);
+    PyStructSequence_InitType(&trace_result_type, &trace_result_desc);
     PyStructSequence_InitType(&stream_slot_type, &stream_slot_desc);
     PyStructSequence_InitType(&stream_status_type, &stream_status_desc);
     PyStructSequence_InitType(&stat_powerups_type, &stat_powerups_desc);
@@ -3657,6 +4558,9 @@ static PyObject* PyMinqlxtended_InitModule(void) {
         {&demo_status_type, &demo_status_desc},
         {&demo_scan_type, &demo_scan_desc},
         {&reliable_status_type, &reliable_status_desc},
+        {&input_stats_type, &input_stats_desc},
+        {&aim_stats_type, &aim_stats_desc},
+        {&trace_result_type, &trace_result_desc},
         {&stream_slot_type, &stream_slot_desc},
         {&stream_status_type, &stream_status_desc},
         {&stat_powerups_type, &stat_powerups_desc},
@@ -3682,8 +4586,11 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     Py_INCREF((PyObject*)&demo_status_type);
     Py_INCREF((PyObject*)&demo_scan_type);
     Py_INCREF((PyObject*)&reliable_status_type);
+    Py_INCREF((PyObject*)&input_stats_type);
+    Py_INCREF((PyObject*)&aim_stats_type);
     Py_INCREF((PyObject*)&stream_slot_type);
     Py_INCREF((PyObject*)&stream_status_type);
+    Py_INCREF((PyObject*)&trace_result_type);
     Py_INCREF((PyObject*)&stat_powerups_type);
     Py_INCREF((PyObject*)&stat_holdables_type);
     Py_INCREF((PyObject*)&player_expanded_stats_type);
@@ -3699,8 +4606,11 @@ static PyObject* PyMinqlxtended_InitModule(void) {
     PyModule_AddObject(module, "DemoStatus", (PyObject*)&demo_status_type);
     PyModule_AddObject(module, "DemoScan", (PyObject*)&demo_scan_type);
     PyModule_AddObject(module, "ReliableStatus", (PyObject*)&reliable_status_type);
+    PyModule_AddObject(module, "InputStats", (PyObject*)&input_stats_type);
+    PyModule_AddObject(module, "AimStats", (PyObject*)&aim_stats_type);
     PyModule_AddObject(module, "StreamSlot", (PyObject*)&stream_slot_type);
     PyModule_AddObject(module, "StreamStatus", (PyObject*)&stream_status_type);
+    PyModule_AddObject(module, "TraceResult", (PyObject*)&trace_result_type);
     PyModule_AddObject(module, "StatPowerups", (PyObject*)&stat_powerups_type);
     PyModule_AddObject(module, "StatHoldables", (PyObject*)&stat_holdables_type);
     PyModule_AddObject(module, "PlayerExpandedStats", (PyObject*)&player_expanded_stats_type);

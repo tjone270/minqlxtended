@@ -33,15 +33,22 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <stdlib.h>
 #include <string.h>
 
+#include "commands.h"
 #include "common.h"
+#include "dllmain.h"
+#include "engine/game.h"
 #include "engine/patterns.h"
-#include "engine/quake_common.h"
+#include "features/aim_watch.h"
 #include "features/demos.h"
+#include "features/footsteps.h"
+#include "features/fps.h"
+#include "features/input_watch.h"
 #include "features/rcon_send.h"
 #include "features/reliable.h"
 #include "features/scoreboard.h"
 #include "features/steam_query_limit.h"
 #include "features/stream.h"
+#include "hooks.h"
 #include "maps_parser.h"
 
 // For comparison with the dedi's executable name to avoid segfaulting
@@ -52,8 +59,8 @@ const char qzeroded[]    = "qzeroded.x64";
 const char qagame_name[] = "qagamex64.so";
 
 // Global variables.
-int common_initialized = 0;
-int cvars_initialized  = 0;
+int common_initialized  = 0;
+int cvars_initialized   = 0;
 atomic_int vm_rehooking = 0;
 serverStatic_t* svs;
 server_t* sv;
@@ -84,8 +91,11 @@ Sys_SetModuleOffset_ptr Sys_SetModuleOffset;
 SV_SpawnServer_ptr SV_SpawnServer;
 Cmd_ExecuteString_ptr Cmd_ExecuteString;
 Sys_IsLANAddress_ptr Sys_IsLANAddress;
+hurt_touch_ptr hurt_touch;
+target_laser_think_ptr target_laser_think;
 idSteamServer_DownloadItem_ptr idSteamServer_DownloadItem;
 SV_HandleSteamPacket_ptr SV_HandleSteamPacket;
+OnDownloadItemResult_ptr OnDownloadItemResult;
 SV_LinkEntity_ptr SV_LinkEntity;
 SV_UnlinkEntity_ptr SV_UnlinkEntity;
 
@@ -94,6 +104,7 @@ G_RunFrame_ptr G_RunFrame;
 G_AddEvent_ptr G_AddEvent;
 G_InitGame_ptr G_InitGame;
 G_ShutdownGame_ptr G_ShutdownGame;
+G_ClientThink_ptr G_ClientThink;
 CheckPrivileges_ptr CheckPrivileges;
 ClientConnect_ptr ClientConnect;
 ClientSpawn_ptr ClientSpawn;
@@ -102,9 +113,23 @@ pint Cmd_CallVote_f_addr;
 G_Say_ptr G_Say;
 SetTeam_ptr SetTeam;
 FireWeapon_ptr FireWeapon;
+CheckGauntletAttack_ptr CheckGauntletAttack;
 G_Damage_ptr G_Damage;
 player_die_ptr player_die;
 Touch_Item_ptr Touch_Item;
+TossClientItems_ptr TossClientItems;
+Pmove_ptr Pmove;
+fire_missile_ptr fire_rocket;
+fire_missile_ptr fire_grenade;
+fire_missile_ptr fire_plasma;
+fire_missile_ptr fire_bfg;
+fire_missile_ptr fire_prox;
+fire_nail_ptr fire_nail;
+G_TempEntity_ptr G_TempEntity;
+TeleportPlayer_ptr TeleportPlayer;
+rp_touch_ptr rp_touch;
+STAT_AddPlayerMedalStat_ptr AddPlayerMedalStat;
+STAT_AddCTFFlagStat_ptr AddCTFFlagStat;
 LaunchItem_ptr LaunchItem;
 Drop_Item_ptr Drop_Item;
 RespawnItem_ptr RespawnItem;
@@ -117,7 +142,7 @@ MP_PauseThink_ptr MP_PauseThink;
 MP_StopDemo_ptr MP_StopDemo;
 MP_LockOrUnlockTeam_ptr MP_LockOrUnlockTeam;
 
-// The match-play globals. All six are set together or not at all; see quake_common.h.
+// The match-play globals. All six are set together or not at all; see dllmain.h.
 int* mp_unpauseTime;
 int* mp_pauseCaller;
 qboolean* mp_pausedByServer;
@@ -217,6 +242,14 @@ static void SearchFunctions(void) {
         DebugPrint("WARNING: Unable to find SV_HandleSteamPacket. The Steam query limit is disabled.\n");
     } else {
         DebugPrint("SV_HandleSteamPacket: %p\n", SV_HandleSteamPacket);
+    }
+
+    // Another tolerated miss: only the workshop_downloaded event needs it.
+    OnDownloadItemResult = (OnDownloadItemResult_ptr)PatternSearchModule(&module, PTRN_ONDOWNLOADITEMRESULT, MASK_ONDOWNLOADITEMRESULT);
+    if (OnDownloadItemResult == NULL) {
+        DebugPrint("WARNING: Unable to find OnDownloadItemResult. workshop_downloaded will not fire.\n");
+    } else {
+        DebugPrint("OnDownloadItemResult: %p\n", OnDownloadItemResult);
     }
 
     /*
@@ -393,10 +426,96 @@ void SearchVmFunctions(void) {
         DebugPrint("SelectScoreboardMessage: %p\n", SelectScoreboardMessage);
     }
 
+    // Tolerated: losing it leaves the gauntlet's trace out of .ucmd_91 results.
+    CheckGauntletAttack = (CheckGauntletAttack_ptr)PatternSearch(
+        (void*)((pint)qagame + 0xB000), 0xB0000, PTRN_CHECKGAUNTLETATTACK, MASK_CHECKGAUNTLETATTACK);
+    if (CheckGauntletAttack == NULL) {
+        DebugPrint("WARNING: Unable to find CheckGauntletAttack. Input results will leave out "
+                   "gauntlet traces...\n");
+    } else {
+        DebugPrint("CheckGauntletAttack: %p\n", CheckGauntletAttack);
+    }
+
+    // Tolerated: without them a trigger_hurt and a target_laser hit once per server frame,
+    // as they do on a stock server.
+    hurt_touch = (hurt_touch_ptr)PatternSearch(
+        (void*)((pint)qagame + 0xB000), 0xB0000, PTRN_HURT_TOUCH, MASK_HURT_TOUCH);
+    target_laser_think = (target_laser_think_ptr)PatternSearch(
+        (void*)((pint)qagame + 0xB000), 0xB0000, PTRN_TARGET_LASER_THINK, MASK_TARGET_LASER_THINK);
+    if (hurt_touch == NULL || target_laser_think == NULL) {
+        DebugPrint("WARNING: Unable to find hurt_touch (%p) or target_laser_think (%p). "
+                   "qlx_fpsNormaliseDamage will not cover it...\n",
+                   hurt_touch, target_laser_think);
+    } else {
+        DebugPrint("hurt_touch: %p\n", hurt_touch);
+        DebugPrint("target_laser_think: %p\n", target_laser_think);
+    }
+
+    Footsteps_VmLoaded();
+
+#ifndef NOPY
+    // Tolerated: each costs the one event named.
+    // A miss costs the one native that calls it, which then raises.
+#define VM_SEARCH_NATIVE(name, type, ptrn, mask)                                                  \
+    name = (type)PatternSearch((void*)((pint)qagame + 0xB000), 0xB0000, ptrn, mask);              \
+    if (name == NULL) {                                                                           \
+        DebugPrint("WARNING: Unable to find " #name ". The native that uses it will raise...\n"); \
+    } else {                                                                                      \
+        DebugPrint(#name ": %p\n", name);                                                         \
+    }
+    VM_SEARCH_NATIVE(fire_rocket, fire_missile_ptr, PTRN_FIRE_ROCKET, MASK_FIRE_ROCKET);
+    VM_SEARCH_NATIVE(fire_grenade, fire_missile_ptr, PTRN_FIRE_GRENADE, MASK_FIRE_GRENADE);
+    VM_SEARCH_NATIVE(fire_plasma, fire_missile_ptr, PTRN_FIRE_PLASMA, MASK_FIRE_PLASMA);
+    VM_SEARCH_NATIVE(fire_bfg, fire_missile_ptr, PTRN_FIRE_BFG, MASK_FIRE_BFG);
+    VM_SEARCH_NATIVE(fire_prox, fire_missile_ptr, PTRN_FIRE_PROX, MASK_FIRE_PROX);
+    VM_SEARCH_NATIVE(fire_nail, fire_nail_ptr, PTRN_FIRE_NAIL, MASK_FIRE_NAIL);
+    VM_SEARCH_NATIVE(G_TempEntity, G_TempEntity_ptr, PTRN_G_TEMPENTITY, MASK_G_TEMPENTITY);
+    VM_SEARCH_NATIVE(TeleportPlayer, TeleportPlayer_ptr, PTRN_TELEPORTPLAYER, MASK_TELEPORTPLAYER);
+#undef VM_SEARCH_NATIVE
+
+    Pmove = (Pmove_ptr)PatternSearch((void*)((pint)qagame + 0xB000), 0xB0000, PTRN_PMOVE, MASK_PMOVE);
+    if (Pmove == NULL) {
+        DebugPrint("WARNING: Unable to find Pmove. Player.speed_factor will do nothing...\n");
+    } else {
+        DebugPrint("Pmove: %p\n", Pmove);
+    }
+
+    rp_touch = (rp_touch_ptr)PatternSearch((void*)((pint)qagame + 0xB000), 0xB0000, PTRN_RP_TOUCH, MASK_RP_TOUCH);
+    if (rp_touch == NULL) {
+        DebugPrint("WARNING: Unable to find rp_touch. Only race_abort will fire for a race...\n");
+    } else {
+        DebugPrint("rp_touch: %p\n", rp_touch);
+    }
+
+    TossClientItems = (TossClientItems_ptr)PatternSearch(
+        (void*)((pint)qagame + 0xB000), 0xB0000, PTRN_TOSSCLIENTITEMS, MASK_TOSSCLIENTITEMS);
+    if (TossClientItems == NULL) {
+        DebugPrint("WARNING: Unable to find TossClientItems. player_items_toss will not fire...\n");
+    } else {
+        DebugPrint("TossClientItems: %p\n", TossClientItems);
+    }
+
+    AddPlayerMedalStat = (STAT_AddPlayerMedalStat_ptr)PatternSearch(
+        (void*)((pint)qagame + 0xB000), 0xB0000, PTRN_STAT_ADDPLAYERMEDALSTAT, MASK_STAT_ADDPLAYERMEDALSTAT);
+    if (AddPlayerMedalStat == NULL) {
+        DebugPrint("WARNING: Unable to find STAT_AddPlayerMedalStat. medal will not fire...\n");
+    } else {
+        DebugPrint("STAT_AddPlayerMedalStat: %p\n", AddPlayerMedalStat);
+    }
+
+    AddCTFFlagStat = (STAT_AddCTFFlagStat_ptr)PatternSearch(
+        (void*)((pint)qagame + 0xB000), 0xB0000, PTRN_STAT_ADDCTFFLAGSTAT, MASK_STAT_ADDCTFFLAGSTAT);
+    if (AddCTFFlagStat == NULL) {
+        DebugPrint("WARNING: Unable to find STAT_AddCTFFlagStat. flag_status will not fire...\n");
+    } else {
+        DebugPrint("STAT_AddCTFFlagStat: %p\n", AddCTFFlagStat);
+    }
+#endif
+
     // The match-play globals, from three anchors none of which is ever called. Misses are
     // tolerated, costing the match_state view and Game.lock/unlock. MP_AllowJoin gives the base;
     // MP_PauseThink and MP_StopDemo read the first and last global directly, pinning both ends of
-    // a block that is a linker layout rather than a struct. If either disagrees, all six stay NULL.
+    // a block that is a linker layout rather than a struct. If either doesn't match, all six stay NULL.
     MP_AllowJoin = (MP_AllowJoin_ptr)PatternSearch(
         (void*)((pint)qagame + 0xB000), 0xB0000, PTRN_MP_ALLOWJOIN, MASK_MP_ALLOWJOIN);
     MP_PauseThink = (MP_PauseThink_ptr)PatternSearch(
@@ -498,6 +617,8 @@ void InitializeStatic(void) {
     Cmd_AddCommand("stopfollowing", StopFollowing);
     Cmd_AddCommand("qlx_prof", ProfileCommand);
     Cmd_AddCommand("qlx_stream", StreamCommand);
+    Cmd_AddCommand("qlx_fps", FpsCommand);
+    Cmd_AddCommand("qlx_input", InputCommand);
 #ifndef NOPY
     // These guard hooks that only a Python build installs. qlx_prof and qlx_stream stay out of
     // the guard: Demo_Capture and G_RunFrame are both hooked either way.
@@ -555,6 +676,19 @@ void InitializeVm(void) {
 void InitializeCvars(void) {
     sv_maxclients = Cvar_FindVar("sv_maxclients");
 
+    // In serverinfo, so a server browser or A2S_RULES shows which build is running. Cvar_Get
+    // leaves serverinfo unmarked, so the value goes in with a forced set.
+    cvar_t* version = Cvar_Get("qlx_version", "", CVAR_ROM | CVAR_SERVERINFO);
+    if (version == NULL || version->string == NULL || strcmp(version->string, MINQLXTENDED_VERSION) != 0) {
+        ENGINE_CVAR_SET2("qlx_version", MINQLXTENDED_VERSION, qtrue);
+    }
+
+    Cvar_Get("qlx_dropBotsOnRestart", "1", CVAR_ARCHIVE);
+
+    Fps_Init();             // sv_fps into systeminfo, and the qlx_fps* cvars.
+    InputWatch_Init();      // The qlx_maxClient* limits.
+    Footsteps_Init();       // qlx_footstepFix.
+    AimWatch_Init();        // qlx_aimStats.
     Demo_Init();            // Register the sv_demo* cvars now.
     Stream_Init();          // ...and the sv_demoStream* ones.
     RconSend_Init();        // ...and sv_rconSendTimeout.
