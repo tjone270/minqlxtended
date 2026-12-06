@@ -38,6 +38,7 @@ typedef struct {
     int time;      // ps.commandTime once the command had run
     int16_t pitch; // the view as the shorts the game builds it from
     int16_t yaw;
+    int16_t delta_yaw; // ps.delta_angles, which a teleport or a spawn rewrites
 } view_t;
 
 typedef struct {
@@ -70,9 +71,10 @@ static int Enabled(void) {
 // adds them.
 static view_t ViewNow(const gclient_t* client) {
     view_t v;
-    v.time  = client->ps.commandTime;
-    v.pitch = (int16_t)((client->pers.cmd.angles[0] + client->ps.delta_angles[0]) & 0xFFFF);
-    v.yaw   = (int16_t)((client->pers.cmd.angles[1] + client->ps.delta_angles[1]) & 0xFFFF);
+    v.time      = client->ps.commandTime;
+    v.pitch     = (int16_t)((client->pers.cmd.angles[0] + client->ps.delta_angles[0]) & 0xFFFF);
+    v.yaw       = (int16_t)((client->pers.cmd.angles[1] + client->ps.delta_angles[1]) & 0xFFFF);
+    v.delta_yaw = (int16_t)(client->ps.delta_angles[1] & 0xFFFF);
     return v;
 }
 
@@ -163,28 +165,28 @@ void AimWatch_Damage(int entering) {
     }
 }
 
+// Somebody the shooter could be aiming at: alive, in play, and on another team where there are teams.
+static int IsTarget(const gentity_t* shooter, const gentity_t* e) {
+    if (e == shooter || !e->inuse || !e->client || e->health <= 0) {
+        return 0;
+    }
+    team_t team = e->client->sess.sessionTeam;
+    return team != TEAM_SPECTATOR && (team == TEAM_FREE || team != shooter->client->sess.sessionTeam);
+}
+
 static void MeasureOffset(const float* start) {
     const gentity_t* shooter = &g_entities[shot_slot];
     view_t now               = ViewNow(shooter->client);
     double view[3];
     Forward(&now, view);
 
-    // The players the game moved back for this shot. With none, everyone else who is in play.
-    uint64_t targets = shot_moved;
-    if (!targets) {
-        for (int n = 0; n < MAX_CLIENTS; n++) {
-            const gentity_t* e = &g_entities[n];
-            if (n != shot_slot && e->inuse && e->client && e->r.linked && e->health > 0) {
-                targets |= 1ull << n;
-            }
-        }
-    }
-
-    for (int n = 0; targets; n++, targets >>= 1) {
-        if (!(targets & 1)) {
+    // The players the game moved back for this shot. With none, everyone who is linked.
+    uint64_t moved = shot_moved;
+    for (int n = 0; n < MAX_CLIENTS; n++) {
+        const gentity_t* e = &g_entities[n];
+        if (!(moved ? (moved >> n) & 1 : e->r.linked) || !IsTarget(shooter, e)) {
             continue;
         }
-        const gentity_t* e = &g_entities[n];
         double to[3];
         for (int i = 0; i < 3; i++) {
             to[i] = e->r.currentOrigin[i] + (e->r.mins[i] + e->r.maxs[i]) / 2 - start[i];
@@ -204,7 +206,8 @@ void AimWatch_Trace(const trace_t* tr, const float* start) {
         shot_traced = 1;
         MeasureOffset(start);
     }
-    if (tr->entityNum >= 0 && tr->entityNum < MAX_CLIENTS) {
+    if (tr->entityNum >= 0 && tr->entityNum < MAX_CLIENTS &&
+        IsTarget(&g_entities[shot_slot], &g_entities[tr->entityNum])) {
         shot_hit = 1;
     }
 }
@@ -238,6 +241,15 @@ void AimWatch_ShotEnd(void) {
         }
         if (now - earlier->time > WINDOW_MS) {
             break;
+        }
+        // A teleport or a spawn turned the view between these two. Yaw alone tells: the game
+        // moves the pitch's delta itself to stop the view at straight up or down.
+        if (earlier->delta_yaw != later.delta_yaw) {
+            break;
+        }
+        if (earlier->pitch == later.pitch && earlier->yaw == later.yaw) {
+            later.time = earlier->time; // no turn, and `b` still stands
+            continue;
         }
         Forward(earlier, a);
         double step = AngleBetween(a, b);
@@ -278,6 +290,9 @@ int AimWatch_Stats(int client_num, aim_stats_t* out) {
 void AimWatch_ClientGone(int client_num) {
     if (client_num >= 0 && client_num < MAX_CLIENTS) {
         memset(&watched[client_num], 0, sizeof(watched[client_num]));
+        if (shot_slot == client_num) {
+            shot_slot = -1; // dropped by a handler in the middle of their own shot
+        }
     }
 }
 

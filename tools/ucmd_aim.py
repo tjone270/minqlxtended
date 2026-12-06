@@ -292,6 +292,8 @@ def turn_before(commands, index):
     now = commands[index]["server_time"]
     i = index
     while i > 0 and now - commands[i - 1]["server_time"] <= WINDOW_MS and not commands[i - 1].get("gap_after"):
+        if (commands[i - 1]["delta_angles"][1] ^ commands[i]["delta_angles"][1]) & 0xFFFF:
+            break  # a teleport or a spawn turned the view here
         step = angle_between(view_vector(commands[i - 1]), view_vector(commands[i]))
         ms = commands[i]["server_time"] - commands[i - 1]["server_time"]
         total += step
