@@ -27,6 +27,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // Pmove's step rates per millisecond (PM_Footsteps).
 #define BOB_DUCKED 0.5f
 #define BOB_RUN 0.4f
+#define BOB_SLOW 0.35f // running keys held, under 32 on both axes
 #define BOB_WALK 0.3f
 
 // PM_FootstepForSurface's surface flags.
@@ -119,18 +120,36 @@ void Footsteps_AfterThink(int client_num) {
     int before_time         = last_time[client_num];
     int msec                = ps->commandTime - before_time;
     last_time[client_num]   = ps->commandTime;
-    if (!before_time || msec <= 0 || ps->pm_type != PM_NORMAL || ps->groundEntityNum == ENTITYNUM_NONE) {
+    if (!before_time || msec <= 0 || ps->pm_type != PM_NORMAL || ps->groundEntityNum == ENTITYNUM_NONE ||
+        (ps->pm_flags & PMF_PAUSED)) {
         return;
     }
+    // A spectator following someone carries that player's state and their own keys.
+    if (ps->clientNum != client_num || client->sess.sessionTeam == TEAM_SPECTATOR) {
+        return;
+    }
+    float vx = ps->velocity[0];
+    float vy = ps->velocity[1];
     if (!cmd->forwardmove && !cmd->rightmove) {
-        phase[client_num] = 0; // the game zeroes its cycle for a player standing still
+        if (vx * vx + vy * vy < 25.0f) {
+            phase[client_num] = 0; // the game zeroes its cycle for a player standing still
+        }
         return;
     }
 
-    int ducked    = ps->pm_flags & PMF_DUCKED;
-    int running   = !ducked && !(cmd->buttons & BUTTON_WALKING);
-    float bobmove = ducked ? BOB_DUCKED : running ? BOB_RUN
-                                                  : BOB_WALK;
+    // Pmove's own order. Only a run makes a footstep, and never with the Scout rune.
+    float bobmove;
+    int running = 0;
+    if (ps->pm_flags & PMF_DUCKED) {
+        bobmove = BOB_DUCKED;
+    } else if (cmd->buttons & BUTTON_WALKING) {
+        bobmove = BOB_WALK;
+    } else if (vx < 32.0f && vx > -32.0f && vy < 32.0f && vy > -32.0f) {
+        bobmove = BOB_SLOW;
+    } else {
+        bobmove = BOB_RUN;
+        running = ps->stats[STAT_RUNE] != RUNE_SCOUT;
+    }
     if (msec * bobmove >= 1.0f) {
         return; // long enough for the game's own cycle to move
     }
@@ -166,11 +185,14 @@ void Footsteps_AfterThink(int client_num) {
     step->s.clientNum = client_num;
 }
 
+// Bots move inside the game's frame, with no command of their own to hook.
 void Footsteps_Frame(void) {
-    if (!temp_entity || !g_entities || !sv_maxclients) {
+    if (!temp_entity || !g_entities || !sv_maxclients || !qlx_footstepFix || !qlx_footstepFix->integer) {
         return;
     }
     for (int i = 0; i < sv_maxclients->integer && i < MAX_CLIENTS; i++) {
-        Footsteps_AfterThink(i);
+        if (g_entities[i].r.svFlags & SVF_BOT) {
+            Footsteps_AfterThink(i);
+        }
     }
 }
