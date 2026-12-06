@@ -419,7 +419,7 @@ static PyStructSequence_Desc reliable_status_desc = {
 static PyTypeObject stream_slot_type = {0};
 
 static PyStructSequence_Field stream_slot_fields[] = {
-    {"slot", "The client slot this describes."},
+    {"slot", "The client slot this describes, or -1 for the multi-POV recording."},
     {"active", "Whether a point of view is open for the slot."},
     {"desynced", "Whether blocks were lost and the relay is waiting on a full snapshot."},
     {"resyncing", "Whether a full snapshot has been asked for and not yet seen."},
@@ -3502,17 +3502,18 @@ static PyObject* PyMinqlxtended_StartStream(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_on_game_thread("start_stream()") || !qlx_valid_client_id(client_id)) {
+    int slot;
+    if (!qlx_on_game_thread("start_stream()") || !qlx_demo_slot(client_id, &slot)) {
         return NULL;
     }
 
-    if (!Stream_Request(client_id, 1)) {
+    if (!Stream_Request(slot, 1)) {
         Py_RETURN_FALSE;
     }
 
     // A point of view has to begin at a gamestate, as a demo does, so a client already in the
     // game starts at their next one. True means blocks are going out now.
-    return PyBool_FromLong(Stream_IsStreaming(client_id) == qtrue);
+    return PyBool_FromLong(Stream_IsStreaming(slot) == qtrue);
 }
 
 static PyObject* PyMinqlxtended_StopStream(PyObject* self, PyObject* args) {
@@ -3521,13 +3522,14 @@ static PyObject* PyMinqlxtended_StopStream(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_on_game_thread("stop_stream()") || !qlx_valid_client_id(client_id)) {
+    int slot;
+    if (!qlx_on_game_thread("stop_stream()") || !qlx_demo_slot(client_id, &slot)) {
         return NULL;
     }
 
-    qboolean was_streaming = Stream_IsStreaming(client_id);
+    qboolean was_streaming = Stream_IsStreaming(slot);
     // -1 so this also overrides sv_demoStream being on globally.
-    if (!Stream_Request(client_id, -1)) {
+    if (!Stream_Request(slot, -1)) {
         Py_RETURN_FALSE;
     }
 
@@ -3776,14 +3778,15 @@ static PyMethodDef minqlxtendedMethods[] = {
      "and sv_demoStreamSlots.\n\n"
      "A point of view can only begin at a gamestate, so a player already in the game starts at "
      "their next one. True means blocks are going out now; a queued request returns False. A "
-     "host must still be configured."},
+     "host must still be configured. client_id -1 is the multi-POV recording."},
     {"stop_stream", PyMinqlxtended_StopStream, METH_VARARGS,
      "stop_stream(client_id) -- stop streaming this player and close their point of view, even "
-     "if sv_demoStream is on."},
+     "if sv_demoStream is on. client_id -1 is the multi-POV recording."},
     {"stream_status", PyMinqlxtended_StreamStatus, METH_NOARGS,
      "stream_status() -- a StreamStatus snapshot of the live demo stream.\n\n"
-     "slots holds a StreamSlot per client slot. A desynced point of view has lost blocks and "
-     "starts again at the next full snapshot. Game thread only."},
+     "slots holds a StreamSlot per client slot, then one with slot -1 while the multi-POV "
+     "recording streams. A desynced point of view has lost blocks and starts again at the next "
+     "full snapshot. Game thread only."},
     {"drop_item", PyMinqlxtended_DropItem, METH_VARARGS,
      "drop_item(client_id, item_id, angle=0.0) -- launch a dropped copy of the item "
      "from the player, returning the new entity's id, or None if nothing spawned.\n\n"

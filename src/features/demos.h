@@ -105,6 +105,7 @@ void Demo_InputDamageEnd(const demo_damage_t* d, const gentity_t* targ, const ge
 /*
  * The disk side of the multi-POV recording, for demo_multipov.c. Game thread only.
  *   Demo_MultiPovAvailable: the slot exists, i.e. sv_maxclients is below 64.
+ *   Demo_MultiPovOn: sv_demoMultiPov is set and the slot exists. The stream reads it too.
  *   Demo_MultiPovWanted: the slot should be recording now (sv_demoMultiPov or a request). Closes
  *     an open segment that no longer is.
  *   Demo_MultiPovWant: with is_gamestate opens a new segment, closing the last one. Otherwise
@@ -112,6 +113,7 @@ void Demo_InputDamageEnd(const demo_damage_t* d, const gentity_t* targ, const ge
  *   Demo_MultiPovBlock: queues one block (body ending in svc_EOF). A full ring closes the segment.
  */
 int Demo_MultiPovAvailable(void);
+int Demo_MultiPovOn(void);
 int Demo_MultiPovWanted(void);
 int Demo_MultiPovWant(int is_gamestate);
 void Demo_MultiPovBlock(int seq, const unsigned char* data, uint32_t len);

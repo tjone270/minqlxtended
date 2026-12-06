@@ -42,6 +42,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "engine/protocol.h"
 #include "profile.h"
 #include "server/dllmain.h"
+#include "stream.h"
 
 #define MP_SLOT DEMO_MULTIPOV_SLOT
 
@@ -113,7 +114,7 @@ static unsigned mp_cmd_head, mp_cmd_tail;
 
 static int32_t mp_seq = 1;     // block sequence the next message gets
 static int32_t mp_cmd_seq;     // last server command sequence written
-static int mp_recording;       // a segment was open at the end of the last frame
+static int mp_recording;       // a segment or POV was open at the end of the last frame
 static int mp_cmd_source = -1; // the client whose own commands are recorded, -1 for none
 
 static int mp_last_time;
@@ -754,13 +755,15 @@ static void mp_frame(void) {
         return;
     }
 
-    if (!Demo_MultiPovWanted()) {
+    int disk_wanted   = Demo_MultiPovWanted();
+    int stream_wanted = Stream_MultiPovWanted();
+    if (!disk_wanted && !stream_wanted) {
         mp_stop();
         return;
     }
 
-    // A new serverId is a map change or a map_restart. A map change has closed the segment
-    // already (Demo_CloseAll), so the next gamestate follows from that. A map_restart sends a
+    // A new serverId is a map change or a map_restart. A map change has closed the segment and
+    // the POV already (Demo_CloseAll, Stream_CloseAll), so the next gamestate follows from that. A map_restart sends a
     // client no gamestate, and this doesn't either.
     if (!mp_serverid_valid || sv->serverId != mp_serverid) {
         mp_serverid       = sv->serverId;
@@ -795,7 +798,11 @@ static void mp_frame(void) {
     }
 #endif
 
-    if (!Demo_IsRecording(MP_SLOT)) {
+    int disk_open   = Demo_IsRecording(MP_SLOT);
+    int stream_open = Stream_IsStreaming(MP_SLOT);
+    int need_disk   = disk_wanted && !disk_open;
+    int need_stream = stream_wanted && !stream_open;
+    if (need_disk || need_stream) {
         int len = mp_write_gamestate(recorder);
         if (len <= 0) {
             if (!mp_logged_size) {
@@ -804,18 +811,27 @@ static void mp_frame(void) {
             }
         } else {
             int32_t seq = mp_seq++;
-            if (Demo_MultiPovWant(1)) {
+            if (need_disk && Demo_MultiPovWant(1)) {
                 Demo_MultiPovBlock(seq, mp_msg_buf, (uint32_t)len);
             }
-            // The configstrings are in the gamestate, and so is whatever was queued before it.
-            mp_cmd_tail   = mp_cmd_head;
+            if (need_stream && Stream_MultiPovWant(1, seq, mp_cmd_seq)) {
+                Stream_MultiPovBlock(seq, 1, 0, mp_msg_buf, (uint32_t)len);
+            }
+            // The configstrings are in the gamestate, so what was queued before it is dropped,
+            // unless the other sink carries on without this gamestate and still needs it. That
+            // sink gets a full snapshot next as well; a repeated command is harmless.
+            if (!(disk_open && !need_disk) && !(stream_open && !need_stream)) {
+                mp_cmd_tail = mp_cmd_head;
+            }
             mp_prev_valid = 0;
             mp_reset_logs();
         }
-        if (!Demo_IsRecording(MP_SLOT)) {
-            mp_stop();
-            return;
-        }
+        disk_open   = Demo_IsRecording(MP_SLOT);
+        stream_open = Stream_IsStreaming(MP_SLOT);
+    }
+    if (!disk_open && !stream_open) {
+        mp_stop();
+        return;
     }
     mp_recording = 1;
 
@@ -826,7 +842,7 @@ static void mp_frame(void) {
     mp_apply_cap(real, 0);
     mp_take_entities(real);
 
-    int full       = !mp_prev_valid;
+    int full       = !mp_prev_valid || (stream_open && Stream_MultiPovWantsFull());
     unsigned taken = 0;
     int len        = mp_write_frame(&ps, full, svs->time, &taken);
     int32_t seq    = mp_seq++;
@@ -842,10 +858,14 @@ static void mp_frame(void) {
     }
     mp_cmd_seq += (int32_t)taken;
 
-    // A segment that doesn't take the frame has closed, and reopens at a gamestate, so the next
-    // delta is never against a frame it lacks.
-    if (Demo_MultiPovWant(0)) {
+    // A sink that doesn't take the frame has either closed (and reopens at a gamestate) or noted
+    // the drop (the stream then asks for a full snapshot), so the next delta is never against a
+    // frame it lacks.
+    if (disk_open && Demo_MultiPovWant(0)) {
         Demo_MultiPovBlock(seq, mp_msg_buf, (uint32_t)len);
+    }
+    if (stream_open && Stream_MultiPovWant(0, seq, mp_cmd_seq)) {
+        Stream_MultiPovBlock(seq, 0, full, mp_msg_buf, (uint32_t)len);
     }
 
     mp_prev_ps    = ps;

@@ -1400,11 +1400,6 @@ static void input_frame(void) {
     }
 }
 
-// sv_demoMultiPov is set and the multi-POV slot exists.
-static int demo_multipov_cvar(void) {
-    return sv_demoMultiPov && sv_demoMultiPov->integer && Demo_MultiPovAvailable();
-}
-
 // An explicit per-slot request wins over the global cvar. The multi-POV slot follows
 // sv_demoMultiPov rather than sv_demoRecord, and needs a free slot number either way.
 static int demo_slot_wanted(int slot) {
@@ -1418,7 +1413,7 @@ static int demo_slot_wanted(int slot) {
         return 0;
     }
     if (slot == DEMO_MULTIPOV_SLOT) {
-        return demo_multipov_cvar();
+        return Demo_MultiPovOn();
     }
     return sv_demoRecord->integer != 0;
 }
@@ -1426,7 +1421,7 @@ static int demo_slot_wanted(int slot) {
 static int demo_reconcile_thread(void) {
     // Needed if we're recording everyone, the multi-POV file, or any one slot was explicitly
     // asked for.
-    int enabled = sv_demoRecord->integer != 0 || demo_multipov_cvar() || demo_forced_on > 0;
+    int enabled = sv_demoRecord->integer != 0 || Demo_MultiPovOn() || demo_forced_on > 0;
 
     if (enabled && demo_state_cached == DEMO_THREAD_RUNNING) {
         return 1;
@@ -2281,6 +2276,10 @@ int Demo_MultiPovAvailable(void) {
     // The recording takes slot number sv_maxclients, the first one no client can have, so a
     // 64-slot server has none to give it.
     return sv_maxclients && sv_maxclients->integer > 0 && sv_maxclients->integer < MAX_CLIENTS;
+}
+
+int Demo_MultiPovOn(void) {
+    return sv_demoMultiPov && sv_demoMultiPov->integer && Demo_MultiPovAvailable();
 }
 
 int Demo_MultiPovWanted(void) {

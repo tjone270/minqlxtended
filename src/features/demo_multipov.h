@@ -33,7 +33,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *   - the server commands that go to everyone and to the followed player.
  *
  * It goes through demos.c's DEMO_MULTIPOV_SLOT, so it is cut, flushed and reported like any
- * other segment. Game thread only, all of it.
+ * other segment, and with sv_demoStream through stream.c's STREAM_MULTIPOV_SLOT. Game thread
+ * only, all of it.
  */
 
 // Once per server frame, after G_RunFrame and the game event poll. Both builds.

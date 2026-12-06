@@ -35,11 +35,13 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * every later snapshot deltas against a frame the relay never saw.
  */
 
-#define MAX_STREAM_CLIENTS MAX_CLIENTS
+// Every client slot, then the multi-POV recording's (demo_multipov.c), which has no client.
+#define STREAM_MULTIPOV_SLOT MAX_CLIENTS
+#define MAX_STREAM_CLIENTS (MAX_CLIENTS + 1)
 
 // Per-slot view for "qlx_stream" and stream_status(). Game thread only, as are its source arrays.
 typedef struct {
-    int slot;
+    int slot;      // -1 for the multi-POV recording
     int active;    // a POV is open for this slot
     int desynced;  // blocks were lost; waiting for a full snapshot to start from
     int resyncing; // a full snapshot has been asked for and not yet seen
@@ -98,6 +100,21 @@ void Stream_Block(int slot, int seq, int is_gamestate, client_t* client, const u
 // A block of server commands only, from demos.c, queued ahead of the block that ends a skipped map
 // load. Same failure handling as Stream_Block.
 void Stream_CatchupBlock(int slot, int seq, const unsigned char* data, uint32_t len);
+
+/*
+ * The multi-POV slot, for demo_multipov.c. It has no client_t, so the recording makes its own
+ * blocks and decides itself which are full snapshots. Game thread only.
+ *   Stream_MultiPovWanted: the slot should stream now (sv_demoStream with sv_demoMultiPov, or a
+ *     request). Closes an open POV that no longer is.
+ *   Stream_MultiPovWant: Stream_Want for the slot. seq is the block's sequence, command_seq the
+ *     recording's server command sequence at a gamestate.
+ *   Stream_MultiPovWantsFull: a resync or a keyframe is due, so the next block should be full.
+ *   Stream_MultiPovBlock: Stream_Block for the slot. is_full marks a snapshot with no delta.
+ */
+int Stream_MultiPovWanted(void);
+int Stream_MultiPovWant(int is_gamestate, int seq, int command_seq);
+int Stream_MultiPovWantsFull(void);
+void Stream_MultiPovBlock(int seq, int is_gamestate, int is_full, const unsigned char* data, uint32_t len);
 
 // Once per game frame, before the engine's own frame. Publishes map changes and configstrings,
 // and sets up the forced full snapshots a resync needs.
