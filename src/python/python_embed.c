@@ -33,6 +33,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "features/aim_watch.h"
 #include "features/console_command.h"
 #include "features/demo_cut.h"
+#include "features/demo_multipov.h"
 #include "features/demos.h"
 #include "features/input_watch.h"
 #include "features/player_events.h"
@@ -356,6 +357,7 @@ static PyStructSequence_Field demo_status_fields[] = {
     {"recording", "Whether a demo segment is currently being written for the player."},
     {"requested", "1 if the player is explicitly being recorded, -1 if explicitly excluded, 0 if following sv_demoRecord."},
     {"path", "Path of the demo being written, or None when not recording."},
+    {"next_seq", "Sequence number the next block of the demo will carry, to give demo_scan as arm_seq."},
     {NULL}};
 
 static PyStructSequence_Desc demo_status_desc = {
@@ -417,7 +419,7 @@ static PyStructSequence_Desc reliable_status_desc = {
 static PyTypeObject stream_slot_type = {0};
 
 static PyStructSequence_Field stream_slot_fields[] = {
-    {"slot", "The client slot this describes."},
+    {"slot", "The client slot this describes, or -1 for the multi-POV recording."},
     {"active", "Whether a point of view is open for the slot."},
     {"desynced", "Whether blocks were lost and the relay is waiting on a full snapshot."},
     {"resyncing", "Whether a full snapshot has been asked for and not yet seen."},
@@ -691,6 +693,24 @@ static qboolean qlx_valid_client_id(int client_id) {
         return qfalse;
     }
 
+    return qtrue;
+}
+
+/* qlx_valid_client_id for the demo calls, which also take -1 for the multi-POV recording. Turns
+ * the id into its demo slot. */
+static qboolean qlx_demo_slot(int client_id, int* slot) {
+    if (client_id == -1) {
+        if (!Demo_MultiPovAvailable()) {
+            PyErr_SetString(PyExc_ValueError, "there is no multi-POV recording with sv_maxclients 64");
+            return qfalse;
+        }
+        *slot = DEMO_MULTIPOV_SLOT;
+        return qtrue;
+    }
+    if (!qlx_valid_client_id(client_id)) {
+        return qfalse;
+    }
+    *slot = client_id;
     return qtrue;
 }
 
@@ -3073,7 +3093,8 @@ static PyObject* PyMinqlxtended_StartDemo(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_on_game_thread("start_demo()") || !qlx_valid_client_id(client_id)) {
+    int slot;
+    if (!qlx_on_game_thread("start_demo()") || !qlx_demo_slot(client_id, &slot)) {
         return NULL;
     }
 
@@ -3082,14 +3103,23 @@ static PyObject* PyMinqlxtended_StartDemo(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!Demo_Request(client_id, 1) || !Demo_RequestInput(client_id, ucmd)) {
+    if (slot == DEMO_MULTIPOV_SLOT) {
+        // No input file for the multi-POV recording.
+        if (ucmd > 0) {
+            PyErr_SetString(PyExc_ValueError, "the multi-POV recording has no input file");
+            return NULL;
+        }
+        if (!Demo_Request(slot, 1)) {
+            Py_RETURN_FALSE;
+        }
+    } else if (!Demo_Request(slot, 1) || !Demo_RequestInput(slot, ucmd)) {
         Py_RETURN_FALSE;
     }
 
     // A demo has to begin at a gamestate, so if the client is already in the game we
     // can only start at their next one. True means the demo is already being written; a
-    // pending request still reads False.
-    return PyBool_FromLong(Demo_IsRecording(client_id) == qtrue);
+    // pending request still reads False. The multi-POV recording opens on the next frame.
+    return PyBool_FromLong(Demo_IsRecording(slot) == qtrue);
 }
 
 static PyObject* PyMinqlxtended_StopDemo(PyObject* self, PyObject* args) {
@@ -3098,13 +3128,14 @@ static PyObject* PyMinqlxtended_StopDemo(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_on_game_thread("stop_demo()") || !qlx_valid_client_id(client_id)) {
+    int slot;
+    if (!qlx_on_game_thread("stop_demo()") || !qlx_demo_slot(client_id, &slot)) {
         return NULL;
     }
 
-    qboolean was_recording = Demo_IsRecording(client_id);
-    // -1 so this also overrides sv_demoRecord being on globally.
-    if (!Demo_Request(client_id, -1)) {
+    qboolean was_recording = Demo_IsRecording(slot);
+    // -1 so this also overrides sv_demoRecord (sv_demoMultiPov for -1) being on globally.
+    if (!Demo_Request(slot, -1)) {
         Py_RETURN_FALSE;
     }
 
@@ -3117,7 +3148,8 @@ static PyObject* PyMinqlxtended_DemoStatus(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_on_game_thread("demo_status()") || !qlx_valid_client_id(client_id)) {
+    int slot;
+    if (!qlx_on_game_thread("demo_status()") || !qlx_demo_slot(client_id, &slot)) {
         return NULL;
     }
 
@@ -3126,7 +3158,7 @@ static PyObject* PyMinqlxtended_DemoStatus(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    const char* path = Demo_GetPath(client_id);
+    const char* path = Demo_GetPath(slot);
     PyObject* py_path;
     if (path) {
         py_path = PyUnicode_FromString(path);
@@ -3139,9 +3171,13 @@ static PyObject* PyMinqlxtended_DemoStatus(PyObject* self, PyObject* args) {
         Py_INCREF(Py_None);
     }
 
-    PyStructSequence_SetItem(status, 0, PyBool_FromLong(Demo_IsRecording(client_id) == qtrue));
-    PyStructSequence_SetItem(status, 1, PyLong_FromLong(Demo_GetRequest(client_id)));
+    // A client's next block goes out under its netchan's outgoing sequence.
+    int next_seq = slot == DEMO_MULTIPOV_SLOT ? MultiPov_NextSeq() : svs->clients[slot].netchan.outgoingSequence;
+
+    PyStructSequence_SetItem(status, 0, PyBool_FromLong(Demo_IsRecording(slot) == qtrue));
+    PyStructSequence_SetItem(status, 1, PyLong_FromLong(Demo_GetRequest(slot)));
     PyStructSequence_SetItem(status, 2, py_path);
+    PyStructSequence_SetItem(status, 3, PyLong_FromLong(next_seq));
 
     return status;
 }
@@ -3156,11 +3192,12 @@ static PyObject* PyMinqlxtended_FlushDemo(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_on_game_thread("flush_demo()") || !qlx_valid_client_id(client_id)) {
+    int slot;
+    if (!qlx_on_game_thread("flush_demo()") || !qlx_demo_slot(client_id, &slot)) {
         return NULL;
     }
 
-    return PyBool_FromLong(Demo_Flush(client_id) == qtrue);
+    return PyBool_FromLong(Demo_Flush(slot) == qtrue);
 }
 
 static PyObject* MakeDemoScan(const demo_cut_scan_t* s) {
@@ -3465,17 +3502,18 @@ static PyObject* PyMinqlxtended_StartStream(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_on_game_thread("start_stream()") || !qlx_valid_client_id(client_id)) {
+    int slot;
+    if (!qlx_on_game_thread("start_stream()") || !qlx_demo_slot(client_id, &slot)) {
         return NULL;
     }
 
-    if (!Stream_Request(client_id, 1)) {
+    if (!Stream_Request(slot, 1)) {
         Py_RETURN_FALSE;
     }
 
     // A point of view has to begin at a gamestate, as a demo does, so a client already in the
     // game starts at their next one. True means blocks are going out now.
-    return PyBool_FromLong(Stream_IsStreaming(client_id) == qtrue);
+    return PyBool_FromLong(Stream_IsStreaming(slot) == qtrue);
 }
 
 static PyObject* PyMinqlxtended_StopStream(PyObject* self, PyObject* args) {
@@ -3484,13 +3522,14 @@ static PyObject* PyMinqlxtended_StopStream(PyObject* self, PyObject* args) {
         return NULL;
     }
 
-    if (!qlx_on_game_thread("stop_stream()") || !qlx_valid_client_id(client_id)) {
+    int slot;
+    if (!qlx_on_game_thread("stop_stream()") || !qlx_demo_slot(client_id, &slot)) {
         return NULL;
     }
 
-    qboolean was_streaming = Stream_IsStreaming(client_id);
+    qboolean was_streaming = Stream_IsStreaming(slot);
     // -1 so this also overrides sv_demoStream being on globally.
-    if (!Stream_Request(client_id, -1)) {
+    if (!Stream_Request(slot, -1)) {
         Py_RETURN_FALSE;
     }
 
@@ -3687,13 +3726,15 @@ static PyMethodDef minqlxtendedMethods[] = {
     {"start_demo", PyMinqlxtended_StartDemo, METH_VARARGS,
      "Records a demo of the player regardless of sv_demoRecord. Recording begins at the client's next gamestate. "
      "ucmd sets the player's .ucmd_91 level: 0 none, 1 commands, 2 commands and results, -1 (the default) follows "
-     "sv_demoRecord."},
+     "sv_demoRecord. client_id -1 is the multi-POV recording, regardless of sv_demoMultiPov, which takes no ucmd."},
     {"stop_demo", PyMinqlxtended_StopDemo, METH_VARARGS,
-     "Stops recording the player and finalises any open demo, even if sv_demoRecord is on."},
+     "Stops recording the player and finalises any open demo, even if sv_demoRecord is on. client_id -1 is the "
+     "multi-POV recording."},
     {"demo_status", PyMinqlxtended_DemoStatus, METH_VARARGS,
-     "Returns the player's demo recording state."},
+     "Returns the player's demo recording state. client_id -1 is the multi-POV recording."},
     {"flush_demo", PyMinqlxtended_FlushDemo, METH_VARARGS,
-     "flush_demo(client_id) -- flush the player's open demo, so it can be cut while it records.\n\n"
+     "flush_demo(client_id) -- flush the player's open demo, so it can be cut while it records. client_id -1 is "
+     "the multi-POV recording.\n\n"
      "demo_flushed fires once the writer has done it, with the .part path and the length to give "
      "demo_cut() as max_bytes. False if the player isn't recording or the writer's queue is "
      "full. Game thread only."},
@@ -3737,14 +3778,15 @@ static PyMethodDef minqlxtendedMethods[] = {
      "and sv_demoStreamSlots.\n\n"
      "A point of view can only begin at a gamestate, so a player already in the game starts at "
      "their next one. True means blocks are going out now; a queued request returns False. A "
-     "host must still be configured."},
+     "host must still be configured. client_id -1 is the multi-POV recording."},
     {"stop_stream", PyMinqlxtended_StopStream, METH_VARARGS,
      "stop_stream(client_id) -- stop streaming this player and close their point of view, even "
-     "if sv_demoStream is on."},
+     "if sv_demoStream is on. client_id -1 is the multi-POV recording."},
     {"stream_status", PyMinqlxtended_StreamStatus, METH_NOARGS,
      "stream_status() -- a StreamStatus snapshot of the live demo stream.\n\n"
-     "slots holds a StreamSlot per client slot. A desynced point of view has lost blocks and "
-     "starts again at the next full snapshot. Game thread only."},
+     "slots holds a StreamSlot per client slot, then one with slot -1 while the multi-POV "
+     "recording streams. A desynced point of view has lost blocks and starts again at the next "
+     "full snapshot. Game thread only."},
     {"drop_item", PyMinqlxtended_DropItem, METH_VARARGS,
      "drop_item(client_id, item_id, angle=0.0) -- launch a dropped copy of the item "
      "from the player, returning the new entity's id, or None if nothing spawned.\n\n"

@@ -41,6 +41,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #define DEMO_RING_SIZE (16u * 1024 * 1024) // power of two
 
+// Every client slot, then the multi-POV recording's, which has no client. Only what the writer
+// and an open segment need runs this far. The input and map-load state stops at MAX_CLIENTS.
+#define DEMO_SLOTS (MAX_CLIENTS + 1)
+_Static_assert(DEMO_MULTIPOV_SLOT == DEMO_SLOTS - 1, "the multi-POV slot is the last demo slot");
+
 typedef enum {
     DEMO_REC_OPEN = 1,  // payload: null-terminated file path, then the .ucmd_91 header if input is on
     DEMO_REC_BLOCK,     // payload: message bytes incl. Huffman svc_EOF
@@ -156,13 +161,13 @@ static pthread_cond_t demo_cond              = PTHREAD_COND_INITIALIZER;
 static demo_thread_state_t demo_thread_state = DEMO_THREAD_STOPPED;
 
 static demo_thread_state_t demo_state_cached = DEMO_THREAD_STOPPED;
-static uint8_t demo_active[MAX_CLIENTS]; // slot has an open segment.
+static uint8_t demo_active[DEMO_SLOTS]; // slot has an open segment.
 static unsigned char capture_scratch[MAX_MSGLEN + 64];
 static unsigned char catchup_scratch[MAX_MSGLEN + 64];
 
 // Per-slot override of sv_demoRecord set from Python: 0 follows the cvar, 1 always
 // records, -1 never does. Game thread only, same as demo_active.
-static int8_t demo_request[MAX_CLIENTS];
+static int8_t demo_request[DEMO_SLOTS];
 static int demo_forced_on; // number of slots currently set to 1.
 
 // Per-slot input level set from Python: INPUT_COMMANDS or INPUT_RESULTS, 0 for no .ucmd_91.
@@ -176,8 +181,8 @@ static int32_t demo_bias_cmdseq[MAX_CLIENTS]; // reliableSequence the gamestate 
 // Demo_Frame forces a full snapshot while the client's delta base is below this. 0 is off.
 static int32_t demo_delta_floor[MAX_CLIENTS];
 
-static char demo_path[MAX_CLIENTS][512];
-static uint32_t demo_gen[MAX_CLIENTS]; // bumped per OPEN, to match completions up.
+static char demo_path[DEMO_SLOTS][512];
+static uint32_t demo_gen[DEMO_SLOTS]; // bumped per OPEN, to match completions up.
 
 typedef struct {
     FILE* fh;
@@ -194,7 +199,7 @@ typedef struct {
     long ibytes;
     char ipath[520]; // the .dm_91 path with .ucmd_91 for its suffix
 } demo_client_t;
-static demo_client_t demos[MAX_CLIENTS];
+static demo_client_t demos[DEMO_SLOTS];
 // The failure paths publish the ".part" name, so the completion field has to hold it.
 // Truncating there would report a file that is not on disk.
 _Static_assert(sizeof(((demo_finished_t*)0)->path) >= sizeof(demos[0].path) + 8,
@@ -204,8 +209,8 @@ _Static_assert(sizeof(((demo_finished_t*)0)->input_path) >= sizeof(demos[0].ipat
 static unsigned char writer_scratch[MAX_MSGLEN + 64];
 
 // Finalised segments waiting to be reported to Python: writer pushes, game thread pops,
-// both under demo_lock. Sized to absorb a whole-server finalise, 64 slots at once.
-#define DEMO_DONE_MAX (MAX_CLIENTS + 16)
+// both under demo_lock. Sized to absorb a whole-server finalise, every slot at once.
+#define DEMO_DONE_MAX (DEMO_SLOTS + 16)
 static demo_finished_t demo_done[DEMO_DONE_MAX];
 static unsigned demo_done_head, demo_done_tail;
 static unsigned demo_done_dropped;
@@ -230,6 +235,7 @@ static cvar_t* sv_demoDir;          // output subdirectory, under fs_homepath
 static cvar_t* sv_demoNameFormat;   // filename template: %date %slot %name
 static cvar_t* sv_demoCleanupParts; // remove leftover .part files at startup
 static cvar_t* sv_demoSkipMapLoad;  // leave out the blocks a client is sent while it loads a map
+static cvar_t* sv_demoMultiPov;     // record the multi-POV file too; see demo_multipov.c
 static cvar_t* fs_homepath;
 
 // The game thread's half of input recording. A command is encoded into the slot's stage as it
@@ -307,7 +313,7 @@ static void demo_mkdir_p(const char* path) {
     mkdir(tmp, 0755);
 }
 
-static void demo_build_name(char* out, size_t n, int slot, client_t* client) {
+static void demo_build_name(char* out, size_t n, int slot, const char* client_name) {
     const char* subdir = (sv_demoDir && sv_demoDir->string[0]) ? sv_demoDir->string : "demos";
 
     time_t now = time(NULL);
@@ -318,7 +324,7 @@ static void demo_build_name(char* out, size_t n, int slot, client_t* client) {
     }
 
     char name[64];
-    Demo_SanitiseName(name, sizeof(name), client->name);
+    Demo_SanitiseName(name, sizeof(name), client_name);
 
     const char* fmt = (sv_demoNameFormat && sv_demoNameFormat->string[0]) ? sv_demoNameFormat->string
                                                                           : "%date_slot%slot_%name";
@@ -335,7 +341,11 @@ static void demo_build_name(char* out, size_t n, int slot, client_t* client) {
                 rep = name;
                 i += 5;
             } else if (!strncmp(fmt + i + 1, "slot", 4)) {
-                snprintf(num, sizeof(num), "%02d", slot);
+                if (slot == DEMO_MULTIPOV_SLOT) {
+                    snprintf(num, sizeof(num), "mp");
+                } else {
+                    snprintf(num, sizeof(num), "%02d", slot);
+                }
                 rep = num;
                 i += 5;
             }
@@ -746,7 +756,7 @@ static void* demo_writer_main(void* unused) {
         pthread_mutex_unlock(&demo_lock);
 
         if (hdr.type == DEMO_REC_SHUTDOWN) {
-            for (int i = 0; i < MAX_CLIENTS; i++) {
+            for (int i = 0; i < DEMO_SLOTS; i++) {
                 writer_finalise(&demos[i]);
             }
             pthread_mutex_lock(&demo_lock);
@@ -757,7 +767,7 @@ static void* demo_writer_main(void* unused) {
         }
         // A malformed record is still a record that has been consumed, so it has to be
         // counted like any other or Demo_DrainFinalise would wait for it forever.
-        if (len == hdr.len && hdr.slot >= 0 && hdr.slot < MAX_CLIENTS) {
+        if (len == hdr.len && hdr.slot >= 0 && hdr.slot < DEMO_SLOTS) {
             switch (hdr.type) {
             case DEMO_REC_OPEN:
                 if (len > 0) {
@@ -789,7 +799,7 @@ static void* demo_writer_main(void* unused) {
                 writer_finalise(&demos[hdr.slot]);
                 break;
             case DEMO_REC_CLOSE_ALL:
-                for (int i = 0; i < MAX_CLIENTS; i++) {
+                for (int i = 0; i < DEMO_SLOTS; i++) {
                     writer_finalise(&demos[i]);
                 }
                 break;
@@ -984,7 +994,7 @@ static void input_end_all(void) {
 // A per-slot CLOSE. Its seq carries any input drop count the last INPUT record couldn't.
 static void demo_put_close(int slot) {
     demo_rec_hdr_t hdr = {DEMO_REC_CLOSE, slot, 0, 0};
-    if (input_open[slot]) {
+    if (slot < MAX_CLIENTS && input_open[slot]) {
         input_flush_final(slot);
         hdr.seq = (int32_t)input_end(slot);
     }
@@ -1390,20 +1400,28 @@ static void input_frame(void) {
     }
 }
 
-// An explicit per-slot request wins over the global cvar.
+// An explicit per-slot request wins over the global cvar. The multi-POV slot follows
+// sv_demoMultiPov rather than sv_demoRecord, and needs a free slot number either way.
 static int demo_slot_wanted(int slot) {
+    if (slot == DEMO_MULTIPOV_SLOT && !Demo_MultiPovAvailable()) {
+        return 0;
+    }
     if (demo_request[slot] > 0) {
         return 1;
     }
     if (demo_request[slot] < 0) {
         return 0;
     }
+    if (slot == DEMO_MULTIPOV_SLOT) {
+        return Demo_MultiPovOn();
+    }
     return sv_demoRecord->integer != 0;
 }
 
 static int demo_reconcile_thread(void) {
-    // Needed if we're recording everyone, or any one slot was explicitly asked for.
-    int enabled = sv_demoRecord->integer != 0 || demo_forced_on > 0;
+    // Needed if we're recording everyone, the multi-POV file, or any one slot was explicitly
+    // asked for.
+    int enabled = sv_demoRecord->integer != 0 || Demo_MultiPovOn() || demo_forced_on > 0;
 
     if (enabled && demo_state_cached == DEMO_THREAD_RUNNING) {
         return 1;
@@ -1554,6 +1572,7 @@ void Demo_Init(void) {
     sv_demoNameFormat   = Cvar_Get("sv_demoNameFormat", "%date_slot%slot_%name", CVAR_ARCHIVE);
     sv_demoCleanupParts = Cvar_Get("sv_demoCleanupParts", "1", CVAR_ARCHIVE);
     sv_demoSkipMapLoad  = Cvar_Get("sv_demoSkipMapLoad", "1", CVAR_ARCHIVE);
+    sv_demoMultiPov     = Cvar_Get("sv_demoMultiPov", "0", CVAR_ARCHIVE);
     fs_homepath         = Cvar_FindVar("fs_homepath");
 
     // Once per process: by the second G_InitGame the .part files on disk are our own. So
@@ -1572,7 +1591,8 @@ static int Demo_Interested(int slot) {
     return sv_demoRecord && sv_demoRecord->integer;
 }
 
-static int Demo_Want(int slot, int is_gamestate, client_t* client) {
+// client is NULL for the multi-POV slot, which has no input file.
+static int Demo_Want(int slot, int is_gamestate, const char* name, const client_t* client) {
     if (!sv_demoRecord || !fs_homepath) {
         return 0;
     }
@@ -1601,9 +1621,9 @@ static int Demo_Want(int slot, int is_gamestate, client_t* client) {
         // The path, then the .ucmd_91 header when this segment records input too.
         unsigned char payload[512 + INPUT_HDR_SIZE];
         char* path = (char*)payload;
-        demo_build_name(path, 512, slot, client);
+        demo_build_name(path, 512, slot, name);
         size_t plen = strlen(path) + 1;
-        int input   = input_wanted(slot);
+        int input   = client ? input_wanted(slot) : 0;
         if (input) {
             input_header(payload + plen, slot, client, input);
         }
@@ -1739,7 +1759,7 @@ static void Demo_CaptureBody(msg_t* msg, client_t* client) {
         resumed                = 1;
     }
 
-    int to_disk   = disk_maybe && Demo_Want((int)slot, is_gamestate, client);
+    int to_disk   = disk_maybe && Demo_Want((int)slot, is_gamestate, client->name, client);
     int to_stream = stream_maybe && Stream_Want((int)slot, is_gamestate, client);
 
     if (is_gamestate) {
@@ -2093,6 +2113,7 @@ void Demo_ClearRequests(void) {
         Demo_Request(slot, 0); // keeps demo_forced_on in step
         demo_input_request[slot] = -1;
     }
+    Demo_Request(DEMO_MULTIPOV_SLOT, 0);
 }
 
 // Milliseconds from now, on the clock PTHREAD_COND_INITIALIZER leaves a condvar using.
@@ -2172,7 +2193,7 @@ void Demo_DrainFinalise(void) {
 }
 
 qboolean Demo_Request(int slot, int mode) {
-    if (slot < 0 || slot >= MAX_CLIENTS) {
+    if (slot < 0 || slot >= DEMO_SLOTS) {
         return qfalse;
     }
 
@@ -2193,7 +2214,7 @@ qboolean Demo_Request(int slot, int mode) {
 }
 
 int Demo_GetRequest(int slot) {
-    if (slot < 0 || slot >= MAX_CLIENTS) {
+    if (slot < 0 || slot >= DEMO_SLOTS) {
         return 0;
     }
     return demo_request[slot];
@@ -2208,14 +2229,14 @@ qboolean Demo_RequestInput(int slot, int level) {
 }
 
 qboolean Demo_IsRecording(int slot) {
-    if (slot < 0 || slot >= MAX_CLIENTS) {
+    if (slot < 0 || slot >= DEMO_SLOTS) {
         return qfalse;
     }
     return demo_active[slot] ? qtrue : qfalse;
 }
 
 const char* Demo_GetPath(int slot) {
-    if (slot < 0 || slot >= MAX_CLIENTS || !demo_active[slot] || !demo_path[slot][0]) {
+    if (slot < 0 || slot >= DEMO_SLOTS || !demo_active[slot] || !demo_path[slot][0]) {
         return NULL;
     }
     return demo_path[slot];
@@ -2224,13 +2245,13 @@ const char* Demo_GetPath(int slot) {
 // See writer_handle_flush. We send the generation so the writer can fail the request if
 // the slot has moved on to another segment by then.
 qboolean Demo_Flush(int slot) {
-    if (slot < 0 || slot >= MAX_CLIENTS) {
+    if (slot < 0 || slot >= DEMO_SLOTS) {
         return qfalse;
     }
     if (demo_state_cached != DEMO_THREAD_RUNNING || !demo_active[slot]) {
         return qfalse;
     }
-    if (input_open[slot]) {
+    if (slot < MAX_CLIENTS && input_open[slot]) {
         input_flush(slot, INPUT_RING_RESERVE); // so the writer flushes this frame's commands too
     }
     demo_rec_hdr_t hdr = {DEMO_REC_FLUSH, (int32_t)slot, (int32_t)demo_gen[slot], 0};
@@ -2241,12 +2262,54 @@ qboolean Demo_Flush(int slot) {
 // the same segment, so a reopen in the meantime is never killed by a stale completion.
 // Any .ucmd_91 went out in the same report.
 void Demo_AbandonSlot(int slot, uint32_t gen) {
-    if (slot < 0 || slot >= MAX_CLIENTS || demo_gen[slot] != gen) {
+    if (slot < 0 || slot >= DEMO_SLOTS || demo_gen[slot] != gen) {
         return;
     }
     demo_active[slot] = 0;
-    input_on[slot]    = 0;
-    input_open[slot]  = 0;
+    if (slot < MAX_CLIENTS) {
+        input_on[slot]   = 0;
+        input_open[slot] = 0;
+    }
+}
+
+int Demo_MultiPovAvailable(void) {
+    // The recording takes slot number sv_maxclients, the first one no client can have, so a
+    // 64-slot server has none to give it.
+    return sv_maxclients && sv_maxclients->integer > 0 && sv_maxclients->integer < MAX_CLIENTS;
+}
+
+int Demo_MultiPovOn(void) {
+    return sv_demoMultiPov && sv_demoMultiPov->integer && Demo_MultiPovAvailable();
+}
+
+int Demo_MultiPovWanted(void) {
+    if (!sv_demoRecord || !fs_homepath) {
+        return 0;
+    }
+    if (!demo_slot_wanted(DEMO_MULTIPOV_SLOT)) {
+        if (demo_active[DEMO_MULTIPOV_SLOT]) {
+            demo_put_close(DEMO_MULTIPOV_SLOT);
+            demo_active[DEMO_MULTIPOV_SLOT] = 0;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+int Demo_MultiPovWant(int is_gamestate) {
+    return Demo_Want(DEMO_MULTIPOV_SLOT, is_gamestate, "multipov", NULL);
+}
+
+void Demo_MultiPovBlock(int seq, const unsigned char* data, uint32_t len) {
+    if (!demo_active[DEMO_MULTIPOV_SLOT] || len == 0 || len > sizeof(writer_scratch)) {
+        return;
+    }
+    demo_rec_hdr_t hdr = {DEMO_REC_BLOCK, DEMO_MULTIPOV_SLOT, (int32_t)seq, len};
+    if (demo_ring_put(&hdr, data) != 0) {
+        DebugPrint("demo: ring full, dropping the multi-POV segment\n");
+        demo_active[DEMO_MULTIPOV_SLOT] = 0;
+        demo_put_close(DEMO_MULTIPOV_SLOT);
+    }
 }
 
 unsigned Demo_PendingFinished(void) {

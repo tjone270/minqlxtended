@@ -97,6 +97,7 @@ typedef enum {
     PROF_FRAME_OVERRUN,
     PROF_GAME_EVENTS, // GameEvents_Frame, the whole per-frame state poll.
     PROF_SCRIPTED,    // Python functions run as entity callbacks, summed.
+    PROF_MULTIPOV,    // MultiPov_Frame, the multi-POV recording's frame.
     PROF_COUNT
 } prof_id_t;
 
