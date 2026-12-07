@@ -66,6 +66,12 @@ void Scoreboard_Select(gentity_t* ent);
 // scoreboard in place. qtrue has the caller throw the command away.
 qboolean Scoreboard_FilterCommand(char* cmd);
 
+// Has the game module build ent's scoreboard, trimmed as one being sent would be, and hands
+// every command the build makes to take instead of the client, which gets nothing. For a
+// recording that follows ent. Not at intermission, where the game sends everyone one anyway.
+// qfalse if nothing was built.
+qboolean Scoreboard_BuildFor(gentity_t* ent, void (*take)(const char* cmd));
+
 void Scoreboard_Frame(void);          // send what was held back; call once per game frame
 void Scoreboard_ClientGone(int slot); // a client was dropped
 void Scoreboard_Reset(void);          // map change: counters and anything in progress are stale
