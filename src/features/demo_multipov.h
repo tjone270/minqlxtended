@@ -37,6 +37,34 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * only, all of it.
  */
 
+/*
+ * sv_demoMultiPovChannel 1 adds a player data channel: what each in-game player's own playerState
+ * holds and no entity does (ammo, stats, persistant, powerups...), so a viewer of the file can
+ * show any player's numbers. It goes into fields of that player's own ET_PLAYER entity that the
+ * game leaves at zero for players and cgame never reads for that type, so it takes no entity
+ * slots and the file plays as before. Checked against the decompiled cgame of Quake Live 1069
+ * and in its client. The followed player's own entity is not in the snapshot; his playerState is.
+ *
+ * Version 2 (frame 0xFB02). The data is one bit stream, least significant bit first, laid over
+ * pos.trTime, pos.trDuration, pos.gravity, apos.trTime, apos.trDuration, apos.gravity, time2,
+ * jumpTime (32 bits each), then origin[0..2], origin2[0..2], angles[0], angles[2], angles2[0],
+ * angles2[2], apos.trDelta[0..2] (24 bits each, carried as whole numbers in the float), then
+ * otherEntityNum (10 bits) and modelindex (8 bits): 586 bits. In it:
+ *
+ *   62 bits  which slots are non-zero: ammo[1..15], powerups[1..15], stats[0..15], persistant[0..15]
+ *   24 bits  pm_flags; 4 bits pm_type; 4 bits weaponstate
+ *   1 bit    set if the playerState's eFlags differ from the entity's, then 19 bits: the difference
+ *   1 bit    set if the values below did not all fit; a slot whose value did not is left out of
+ *            the mask, so it reads as zero
+ *   then the non-zero slots in that order:
+ *     ammo, stats, persistant  0 and 8 bits for 0..255, else 1 and 16 bits (sign-extended)
+ *     powerups                 21 bits, signed: milliseconds left at the snapshot's server
+ *                              time; 0xFFFFF for INT_MAX (flags) or 17 minutes and more
+ *
+ * weapon is the entity's own, which the game copies from the playerState.
+ */
+void MultiPov_Init(void);
+
 // Once per server frame, after G_RunFrame and the game event poll. Both builds.
 void MultiPov_Frame(void);
 

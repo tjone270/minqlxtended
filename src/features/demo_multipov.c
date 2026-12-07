@@ -53,6 +53,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // server never sends more (SV_AddEntToSnapshot stops at MAX_SNAPSHOT_ENTITIES).
 #define MP_MAX_SNAPSHOT_ENTITIES 256
 
+// The player data channel; see demo_multipov.h.
+#define MP_CHANNEL_TAG 0xFB02 // in frame
+#define MP_CHANNEL_BITS 586
+static cvar_t* sv_demoMultiPovChannel;
+static int mp_logged_channel;
+
 // What a real follow spectator carries.
 #define MP_SPECTATOR_VIEWHEIGHT 26
 #define MP_PERS_TEAM 3 // the persistant[] index of the team
@@ -385,9 +391,10 @@ static void mp_find_anchor(void) {
 }
 
 static void mp_reset_logs(void) {
-    mp_logged_cap  = 0;
-    mp_logged_size = 0;
-    mp_logged_cmds = 0;
+    mp_logged_channel = 0;
+    mp_logged_cap     = 0;
+    mp_logged_size    = 0;
+    mp_logged_cmds    = 0;
 }
 
 /*
@@ -414,6 +421,136 @@ static void mp_build_ps(demo_playerState_t* ps, int recorder, int server_time) {
         memcpy(ps->origin, mp_anchor_origin, sizeof(ps->origin));
         memcpy(ps->viewangles, mp_anchor_angles, sizeof(ps->viewangles));
     }
+}
+
+typedef struct {
+    uint8_t bits[(MP_CHANNEL_BITS + 7) / 8];
+    int pos;
+    int overflow;
+} mp_bits_t;
+
+static void mp_put(mp_bits_t* b, uint32_t value, int count) {
+    if (b->pos + count > MP_CHANNEL_BITS) {
+        b->overflow = 1;
+        return;
+    }
+    for (int i = 0; i < count; i++, b->pos++) {
+        if (value >> i & 1) {
+            b->bits[b->pos >> 3] |= (uint8_t)(1u << (b->pos & 7));
+        }
+    }
+}
+
+static uint32_t mp_get(const mp_bits_t* b, int at, int count) {
+    uint32_t v = 0;
+    for (int i = 0; i < count; i++) {
+        if (b->bits[(at + i) >> 3] >> ((at + i) & 7) & 1) {
+            v |= 1u << i;
+        }
+    }
+    return v;
+}
+
+// One value of the slot whose mask bit is mask_bit, whole or not at all: one that does not fit
+// leaves the mask, so the reader never meets a slot without its value. kind 0: 0..255 in 9 bits,
+// anything else as its low 16 bits in 17. kind 1: 21 bits as they are.
+static void mp_put_value(mp_bits_t* b, int mask_bit, int kind, int v) {
+    int small = v >= 0 && v <= 255;
+    int need  = kind ? 21 : (small ? 9 : 17);
+    if (b->pos + need > MP_CHANNEL_BITS) {
+        b->bits[mask_bit >> 3] &= (uint8_t)~(1u << (mask_bit & 7));
+        b->overflow = 1;
+        return;
+    }
+    if (kind) {
+        mp_put(b, (uint32_t)v & 0x1fffff, 21);
+    } else if (small) {
+        mp_put(b, 0, 1);
+        mp_put(b, (uint32_t)v, 8);
+    } else {
+        mp_put(b, 1, 1);
+        mp_put(b, (uint32_t)v & 0xffff, 16);
+    }
+}
+
+// Player c's playerState into the spare fields of his own entity; see demo_multipov.h.
+static void mp_pack_channel(demo_entityState_t* o, const playerState_t* p, int server_time) {
+    mp_bits_t b;
+    memset(&b, 0, sizeof(b));
+
+    uint64_t mask = 0;
+    for (int i = 1; i < 16; i++) {
+        mask |= (uint64_t)(p->ammo[i] != 0) << (i - 1);
+        mask |= (uint64_t)(p->powerups[i] != 0) << (15 + i - 1);
+    }
+    for (int i = 0; i < 16; i++) {
+        mask |= (uint64_t)(p->stats[i] != 0) << (30 + i);
+        mask |= (uint64_t)(p->persistant[i] != 0) << (46 + i);
+    }
+    mp_put(&b, (uint32_t)mask, 32);
+    mp_put(&b, (uint32_t)(mask >> 32), 30);
+    mp_put(&b, (uint32_t)p->pm_flags & 0xffffff, 24);
+    mp_put(&b, (uint32_t)p->pm_type & 15, 4);
+    mp_put(&b, (uint32_t)p->weaponstate & 15, 4);
+    // The entity's eFlags are the playerState's but for EF_DEAD, which the game sets on the entity.
+    uint32_t eflags = ((uint32_t)p->eFlags ^ (uint32_t)o->eFlags) & 0x7ffff;
+    mp_put(&b, eflags != 0, 1);
+    if (eflags) {
+        mp_put(&b, eflags, 19);
+    }
+    int overflow_at = b.pos;
+    mp_put(&b, 0, 1);
+
+    for (int i = 1; i < 16; i++) {
+        if (p->ammo[i]) {
+            mp_put_value(&b, i - 1, 0, p->ammo[i]);
+        }
+    }
+    for (int i = 1; i < 16; i++) {
+        if (!p->powerups[i]) {
+            continue;
+        }
+        // Signed: a slot can still hold a time that has just passed.
+        int64_t left = (int64_t)p->powerups[i] - server_time;
+        if (p->powerups[i] == 0x7fffffff || left >= 0xfffff) {
+            left = 0xfffff;
+        } else if (left < -0x100000) {
+            left = -0x100000;
+        }
+        mp_put_value(&b, 15 + i - 1, 1, (int)left);
+    }
+    for (int i = 0; i < 16; i++) {
+        if (p->stats[i]) {
+            mp_put_value(&b, 30 + i, 0, p->stats[i]);
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        if (p->persistant[i]) {
+            mp_put_value(&b, 46 + i, 0, p->persistant[i]);
+        }
+    }
+    if (b.overflow) {
+        b.bits[overflow_at >> 3] |= (uint8_t)(1u << (overflow_at & 7));
+        if (!mp_logged_channel) {
+            mp_logged_channel = 1;
+            DebugPrint("demo: a player's state did not fit the multi-POV data channel; some slots are left out\n");
+        }
+    }
+
+    int32_t* words[8] = {&o->pos.trTime, &o->pos.trDuration, &o->pos.gravity, &o->apos.trTime,
+                         &o->apos.trDuration, &o->apos.gravity, &o->time2, &o->jumpTime};
+    for (int i = 0; i < 8; i++) {
+        *words[i] = (int32_t)mp_get(&b, i * 32, 32);
+    }
+    float* floats[13] = {&o->origin[0], &o->origin[1], &o->origin[2], &o->origin2[0], &o->origin2[1],
+                         &o->origin2[2], &o->angles[0], &o->angles[2], &o->angles2[0], &o->angles2[2],
+                         &o->apos.trDelta[0], &o->apos.trDelta[1], &o->apos.trDelta[2]};
+    for (int i = 0; i < 13; i++) {
+        *floats[i] = (float)mp_get(&b, 256 + i * 24, 24); // below 2^24, so exact
+    }
+    o->otherEntityNum = (int)mp_get(&b, 568, 10);
+    o->modelindex     = (int)mp_get(&b, 578, 8);
+    o->frame          = MP_CHANNEL_TAG;
 }
 
 // Every entity a client could be sent, without the PVS: SV_AddEntitiesVisibleFromPoint's
@@ -453,6 +590,10 @@ static int mp_collect_entities(const float* eye) {
 
         mp_cand_t* c = &mp_cand[count++];
         mp_conv_entity(&c->es, &ent->s, e);
+        if (ent->s.eType == ET_PLAYER && e < MAX_CLIENTS && sv_demoMultiPovChannel &&
+            sv_demoMultiPovChannel->integer && mp_in_game(e)) {
+            mp_pack_channel(&c->es, mp_ps(e), svs->time);
+        }
         int type = ent->s.eType;
         if (type == ET_PLAYER || type == ET_MISSILE || type >= ET_EVENTS) {
             c->drop_class = 0;
@@ -906,6 +1047,13 @@ static void mp_frame(void) {
     mp_prev_count = mp_cur_count;
     memcpy(mp_prev_ents, mp_cur_ents, (size_t)mp_cur_count * sizeof(mp_cur_ents[0]));
     mp_prev_valid = 1;
+}
+
+void MultiPov_Init(void) {
+    if (!Cvar_Get) {
+        return;
+    }
+    sv_demoMultiPovChannel = Cvar_Get("sv_demoMultiPovChannel", "0", CVAR_ARCHIVE);
 }
 
 void MultiPov_Frame(void) {
