@@ -113,6 +113,8 @@ static struct {
     int num_light;
 
     qboolean measuring; // the throwaway build is running; nothing it sends may leave
+    // Scoreboard_BuildFor is running: what it sends goes here rather than to the client.
+    void (*take)(const char* cmd);
     int measured_len;
     int measured_builder;
 
@@ -916,6 +918,10 @@ qboolean Scoreboard_FilterCommand(char* cmd) {
     }
 
     if (!is_scoreboard(cmd)) {
+        if (sb.take) {
+            sb.take(cmd);
+            return qtrue;
+        }
         return qfalse;
     }
 
@@ -946,6 +952,10 @@ qboolean Scoreboard_FilterCommand(char* cmd) {
         if (built != SB_BUILDER_NONE && qlx_scoreboardTrim && qlx_scoreboardTrim->integer) {
             repair(cmd, built);
         }
+    }
+    if (sb.take) {
+        sb.take(cmd);
+        return qtrue;
     }
     return qfalse;
 }
@@ -1017,6 +1027,19 @@ void Scoreboard_Select(gentity_t* ent) {
     send(ent, slot);
 }
 
+qboolean Scoreboard_BuildFor(gentity_t* ent, void (*take)(const char* cmd)) {
+    if (!take || sb.take || !SelectScoreboardMessage || !level || !level->clients || level->intermissionTime ||
+        slot_of(ent) < 0) {
+        return qfalse;
+    }
+    sb.take = take;
+    begin(ent);
+    SelectScoreboardMessage(ent);
+    unwind();
+    sb.take = NULL;
+    return qtrue;
+}
+
 void Scoreboard_Frame(void) {
     if (!sb_any_pending) {
         return;
@@ -1085,6 +1108,7 @@ void Scoreboard_Reset(void) {
     sb.sorted_changed = qfalse;
     sb.num_light      = 0;
     sb.measuring      = qfalse;
+    sb.take           = NULL;
     sb.planned        = qfalse;
     sb.pinned         = -1;
     memset(sb.header, 0, sizeof(sb.header));

@@ -24,7 +24,8 @@ COMMON_SOURCES = src/server/dllmain.c src/server/hooks.c src/server/commands.c \
                  src/hook/protect.c \
                  src/features/aim_watch.c src/features/demos.c src/features/demo_name.c src/features/footsteps.c src/features/fps.c src/features/input_watch.c src/features/profile.c \
                  src/features/rcon_send.c src/features/signals.c src/features/steam_query_limit.c \
-                 src/features/stream.c
+                 src/features/stream.c src/features/demo_multipov.c \
+                 src/engine/msg.c src/engine/huffman.c
 
 SOURCES_NOPY += $(COMMON_SOURCES)
 SOURCES += $(COMMON_SOURCES) \
@@ -34,7 +35,8 @@ SOURCES += $(COMMON_SOURCES) \
            src/features/console_command.c \
            src/python/python_embed.c src/python/python_dispatchers.c src/python/python_objects.c
 # demo_cut.c, our .dm_91 reader and cutter, for the demo_scan, demo_cut and demo_index natives.
-SOURCES += src/features/demo_cut.c src/engine/msg.c src/engine/huffman.c
+# Its codec, msg.c and huffman.c, is in COMMON_SOURCES: the multi-POV recording writes with it.
+SOURCES += src/features/demo_cut.c
 
 # One object directory per target. The four sets of flags differ, and a shared directory
 # would let stale -O0 debug objects link into the release .so.

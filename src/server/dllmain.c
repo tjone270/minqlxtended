@@ -39,6 +39,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "engine/game.h"
 #include "engine/patterns.h"
 #include "features/aim_watch.h"
+#include "features/demo_multipov.h"
 #include "features/demos.h"
 #include "features/footsteps.h"
 #include "features/fps.h"
@@ -690,6 +691,7 @@ void InitializeCvars(void) {
     Footsteps_Init();       // qlx_footstepFix.
     AimWatch_Init();        // qlx_aimStats.
     Demo_Init();            // Register the sv_demo* cvars now.
+    MultiPov_Init();        // ...and sv_demoMultiPovChannel.
     Stream_Init();          // ...and the sv_demoStream* ones.
     RconSend_Init();        // ...and sv_rconSendTimeout.
     SteamQueryLimit_Init(); // ...and qlx_steamQuery*.

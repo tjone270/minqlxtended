@@ -45,6 +45,11 @@ typedef struct {
     char input_path[528];
 } demo_finished_t;
 
+// The multi-POV recording (sv_demoMultiPov, demo_multipov.c) is not a client, so it gets a slot
+// number of its own after the last client's. The per-slot Demo_* calls below take it, and
+// demo_finished_t.slot carries it for its segments. Python sees it as client id -1.
+#define DEMO_MULTIPOV_SLOT MAX_CLIENTS
+
 void Demo_Init(void);                            // register + cache cvars
 void Demo_Capture(msg_t* msg, client_t* client); // called for every S2C message
 void Demo_ClientDisconnect(int slot);            // finalise a client's demo
@@ -96,6 +101,22 @@ typedef struct {
 void Demo_InputDamageBegin(demo_damage_t* d, const gentity_t* targ, const gentity_t* attacker);
 void Demo_InputDamageEnd(const demo_damage_t* d, const gentity_t* targ, const gentity_t* inflictor,
                          const gentity_t* attacker, int dflags, int mod);
+
+/*
+ * The disk side of the multi-POV recording, for demo_multipov.c. Game thread only.
+ *   Demo_MultiPovAvailable: the slot exists, i.e. sv_maxclients is below 64.
+ *   Demo_MultiPovOn: sv_demoMultiPov is set and the slot exists. The stream reads it too.
+ *   Demo_MultiPovWanted: the slot should be recording now (sv_demoMultiPov or a request). Closes
+ *     an open segment that no longer is.
+ *   Demo_MultiPovWant: with is_gamestate opens a new segment, closing the last one. Otherwise
+ *     says whether the open segment takes the block.
+ *   Demo_MultiPovBlock: queues one block (body ending in svc_EOF). A full ring closes the segment.
+ */
+int Demo_MultiPovAvailable(void);
+int Demo_MultiPovOn(void);
+int Demo_MultiPovWanted(void);
+int Demo_MultiPovWant(int is_gamestate);
+void Demo_MultiPovBlock(int seq, const unsigned char* data, uint32_t len);
 
 // Completion queue. Demo_PendingFinished is a lock-free count so the frame hook can skip
 // the rest when there is nothing to report. Game thread only.
