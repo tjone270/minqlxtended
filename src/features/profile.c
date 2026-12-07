@@ -112,6 +112,7 @@ static const char* const prof_names[PROF_COUNT] = {
     "frame_overrun",
     "game event poll",
     "entity scripts",
+    "multi-POV frame",
 };
 
 // prof_names and prof_id_t are parallel arrays, so a probe added to one and not the other

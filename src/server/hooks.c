@@ -36,6 +36,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "engine/patterns.h"
 #include "features/aim_watch.h"
 #include "features/console_command.h"
+#include "features/demo_multipov.h"
 #include "features/demos.h"
 #include "features/footsteps.h"
 #include "features/fps.h"
@@ -241,8 +242,8 @@ void __cdecl My_OnDownloadItemResult(void* self, const void* result) {
 #endif
 
 #ifdef NOPY
-// A nopy build does not hook G_RunFrame, so a segment the writer failed on is reconciled from
-// the outgoing-message path instead. Without it the slot goes on capturing into a file that has
+// A nopy build has no DispatchFinishedDemos, so a segment the writer failed on is reconciled from
+// the outgoing-message path instead, and from the frame for the multi-POV recording. Without it the slot goes on capturing into a file that has
 // been closed and unlinked, and the completion queue fills. One relaxed atomic load when idle.
 static void DrainFinishedDemos(void) {
     if (!Demo_PendingFinished()) {
@@ -454,6 +455,10 @@ void __cdecl My_SV_SendServerCommand(client_t* cl, char* fmt, ...) {
         return;
     }
 
+    // Ahead of the guard below, which can hold a command and send it from its own queue later.
+    // The recording has no ring of its own to protect, so it takes each one as it is submitted.
+    MultiPov_ServerCommand(cl ? (int)(cl - svs->clients) : -1, res);
+
     // Paces bursts that would otherwise cycle commands out of the client's 64-slot
     // reliable ring and drop everyone. qtrue means it has taken the command.
     if (Reliable_Intercept(cl, res)) {
@@ -546,15 +551,17 @@ static void DispatchFinishedDemos(void) {
 
     demo_finished_t done;
     while (Demo_PollFinished(&done)) {
+        // Python knows the multi-POV recording as client id -1.
+        int client_id = done.slot == DEMO_MULTIPOV_SLOT ? -1 : done.slot;
         // A flush leaves the segment recording, so it gets neither the abandon nor demo_finished.
         if (done.flushed) {
-            DemoFlushedDispatcher(done.slot, done.path, done.bytes, done.failed);
+            DemoFlushedDispatcher(client_id, done.path, done.bytes, done.failed);
             continue;
         }
         if (done.failed) {
             Demo_AbandonSlot(done.slot, done.gen);
         }
-        DemoFinishedDispatcher(done.slot, done.path, done.bytes, done.discarded, done.failed);
+        DemoFinishedDispatcher(client_id, done.path, done.bytes, done.discarded, done.failed);
         // Straight after its demo, so a handler can count on having seen demo_finished first.
         if (done.input) {
             DemoInputFinishedDispatcher(done.slot, done.path, done.input_path, done.input_bytes,
@@ -1079,6 +1086,15 @@ void __cdecl My_G_RunFrame(int time) {
         Scripted_Frame();
     }
 #endif
+
+    // After the game event poll, so a plugin that reads next_seq in game_countdown gets the
+    // block this frame writes, as a client's POV starts at the snapshot sent after this frame.
+    if (!sv_spawning) {
+        MultiPov_Frame();
+#ifdef NOPY
+        DrainFinishedDemos(); // nothing else drains a nopy build while no client gets a message
+#endif
+    }
 
     // The engine's own frame is in here too, so this is what we measure the other probes
     // against. It isn't an overhead figure of its own.
