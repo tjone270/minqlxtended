@@ -33,6 +33,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common.h"
@@ -55,6 +56,45 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // The recording's own CS_PLAYERS row: a spectator called "multipov".
 static const char mp_player_row[] =
     "n\\multipov\\t\\3\\model\\sarge\\hmodel\\sarge\\c1\\1\\c2\\1\\hc\\100\\w\\0\\l\\0\\tt\\0\\tl\\0";
+
+/*
+ * A player who joins mid-recording. In FFA and duel cgame defers loading a new client's models
+ * and lends it those of a client below cgs.maxclients that has them (CG_SetDeferredClientInfo). In
+ * a recording whose only other client is its own spectator, in slot sv_maxclients, it finds none,
+ * leaves the models empty, and playback stops on "Invalid models for player entity". So the
+ * recording's serverinfo counts one client more, which takes the spectator in.
+ */
+static char mp_bcs[BIG_INFO_STRING]; // a serverinfo split over bcs0/bcs1/bcs2, being put together
+static size_t mp_bcs_len;
+static int mp_bcs_open;
+
+// in, an info string, into out with sv_maxclients one higher. Unchanged if it has no such key or
+// the result would not fit.
+static void mp_fix_serverinfo(char* out, size_t n, const char* in) {
+    snprintf(out, n, "%s", in);
+    const char* key = strstr(in, "\\sv_maxclients\\");
+    // A key starts right after a separator at an even position; check it is not a value.
+    while (key) {
+        int seps = 0;
+        for (const char* c = in; c < key; c++) {
+            seps += *c == '\\';
+        }
+        if (seps % 2 == 0) {
+            break;
+        }
+        key = strstr(key + 1, "\\sv_maxclients\\");
+    }
+    if (!key) {
+        return;
+    }
+    const char* value = key + strlen("\\sv_maxclients\\");
+    const char* end   = strchr(value, '\\');
+    size_t vlen       = end ? (size_t)(end - value) : strlen(value);
+    int written       = snprintf(out, n, "%.*s%d%s", (int)(value - in), in, atoi(value) + 1, value + vlen);
+    if (written < 0 || (size_t)written >= n) {
+        snprintf(out, n, "%s", in);
+    }
+}
 
 // One message, gamestate or frame. The client refuses a message over MAX_MSGLEN.
 static byte mp_msg_buf[MAX_MSGLEN];
@@ -501,6 +541,11 @@ static int mp_write_gamestate(int recorder) {
         if (!cs || !cs[0]) {
             continue;
         }
+        static char serverinfo[BIG_INFO_STRING];
+        if (i == CS_SERVERINFO) {
+            mp_fix_serverinfo(serverinfo, sizeof(serverinfo), cs);
+            cs = serverinfo;
+        }
         DemoMsg_WriteByte(&m, svc_configstring);
         DemoMsg_WriteShort(&m, i);
         DemoMsg_WriteBigString(&m, cs);
@@ -600,13 +645,7 @@ int32_t MultiPov_NextSeq(void) {
     return mp_seq;
 }
 
-void MultiPov_ServerCommand(int slot, const char* text) {
-    if (!mp_recording || !text) {
-        return;
-    }
-    if (slot >= 0 && slot != mp_cmd_source) {
-        return;
-    }
+static void mp_queue_command(const char* text) {
     size_t len = strlen(text);
     if (len > MP_CMD_MAX_LEN) {
         return; // the engine drops it as well
@@ -622,6 +661,80 @@ void MultiPov_ServerCommand(int slot, const char* text) {
     }
     memcpy(mp_cmd_text[mp_cmd_head % MP_CMD_RING], text, len + 1);
     mp_cmd_head++;
+}
+
+// A new serverinfo, as SV_SetConfigstring sends one: a cs, or bcs0, bcs1... bcs2 past 1000 bytes.
+static void mp_queue_serverinfo(const char* value) {
+    static char fixed[BIG_INFO_STRING];
+    char cmd[MP_CMD_MAX_LEN + 1];
+    mp_fix_serverinfo(fixed, sizeof(fixed), value);
+    size_t len = strlen(fixed);
+    if (len < 1000) {
+        if (snprintf(cmd, sizeof(cmd), "cs %d \"%s\"\n", CS_SERVERINFO, fixed) < (int)sizeof(cmd)) {
+            mp_queue_command(cmd);
+        }
+        return;
+    }
+    for (size_t sent = 0; sent < len;) {
+        size_t chunk     = len - sent > 999 ? 999 : len - sent;
+        const char* word = sent == 0 ? "bcs0" : (sent + chunk == len ? "bcs2" : "bcs1");
+        if (snprintf(cmd, sizeof(cmd), "%s %d \"%.*s\"\n", word, CS_SERVERINFO, (int)chunk, fixed + sent) <
+            (int)sizeof(cmd)) {
+            mp_queue_command(cmd);
+        }
+        sent += chunk;
+    }
+}
+
+// The quoted text of a "cs 0 ..." or "bcsN 0 ..." command, without its quotes, into out.
+static int mp_quoted(char* out, size_t n, const char* text) {
+    const char* open  = strchr(text, '"');
+    const char* close = strrchr(text, '"');
+    if (!open || close <= open || (size_t)(close - open - 1) >= n) {
+        return 0;
+    }
+    memcpy(out, open + 1, (size_t)(close - open - 1));
+    out[close - open - 1] = '\0';
+    return 1;
+}
+
+void MultiPov_ServerCommand(int slot, const char* text) {
+    if (!mp_recording || !text) {
+        return;
+    }
+    if (slot >= 0 && slot != mp_cmd_source) {
+        return;
+    }
+    // The serverinfo goes in with sv_maxclients raised; see mp_fix_serverinfo.
+    static char part[MAX_STRING_CHARS];
+    if (!strncmp(text, "cs 0 ", 5) && mp_quoted(mp_bcs, sizeof(mp_bcs), text)) {
+        mp_bcs_open = 0;
+        mp_queue_serverinfo(mp_bcs);
+        return;
+    }
+    if ((!strncmp(text, "bcs0 0 ", 7) || !strncmp(text, "bcs1 0 ", 7) || !strncmp(text, "bcs2 0 ", 7)) &&
+        mp_quoted(part, sizeof(part), text)) {
+        if (text[3] == '0') {
+            mp_bcs_len  = 0;
+            mp_bcs_open = 1;
+        }
+        if (!mp_bcs_open) {
+            return; // the start of it went out before the recording did
+        }
+        size_t plen = strlen(part);
+        if (mp_bcs_len + plen >= sizeof(mp_bcs)) {
+            mp_bcs_open = 0;
+            return;
+        }
+        memcpy(mp_bcs + mp_bcs_len, part, plen + 1);
+        mp_bcs_len += plen;
+        if (text[3] == '2') {
+            mp_bcs_open = 0;
+            mp_queue_serverinfo(mp_bcs);
+        }
+        return;
+    }
+    mp_queue_command(text);
 }
 
 static void mp_stop(void) {
